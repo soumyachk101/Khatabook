@@ -1,7 +1,8 @@
 {
-  "name": "@khatabook/shared",
-  "version": "1.0.0",
-  "main": "types/index.ts",
-  "types": "types/index.ts",
-  "private": true
+ "name": "khatabook-ai-shared",
+ "version": "1.0.0",
+ "private": true,
+ "description": "Khatabook AI — Shared types, constants, and utilities",
+ "main": "types/index.ts",
+ "types": "types/index.ts"
 }

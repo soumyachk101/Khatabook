@@ -1,53 +1,45 @@
-import React from 'react'
-import { cn } from '@/lib/utils'
-import { Avatar as AvatarPrimitive } from '@radix-ui/react-avatar'
+import * as React from "react"
+import * as AvatarPrimitive from "@radix-ui/react-avatar"
 
-interface AvatarProps {
- src?: string
- alt: string
- name?: string
- size?: 'sm' | 'md' | 'lg'
-}
+import { cn } from "@/lib/utils"
 
-const sizeMap = {
- sm: 'w-8 h-8 text-xs',
- md: 'w-10 h-10 text-sm',
- lg: 'w-12 h-12 text-base',
-}
-
-function getInitials(name: string): string {
- return name
- .split(' ')
- .map((n) => n[0])
- .join('')
- .toUpperCase()
- .slice(0, 2)
-}
-
-function stringToColor(str: string): string {
- let hash = 0
- for (let i = 0; i < str.length; i++) {
- hash = str.charCodeAt(i) + ((hash << 5) - hash)
- }
- const colors = ['#6366F1', '#10B981', '#F59E0B', '#F43F5E', '#8B5CF6', '#EC4899', '#3B82F6']
- return colors[Math.abs(hash) % colors.length]
-}
-
-export function Avatar({ src, alt, name, size = 'md' }: AvatarProps) {
- const initials = name ? getInitials(name) : alt[0].toUpperCase()
- const bgColor = stringToColor(alt)
-
- return (
- <div
- className={cn('rounded-full flex items-center justify-center font-semibold text-white shrink-0', sizeMap[size])}
- style={{ backgroundColor: bgColor }}
- title={name || alt}
- >
- {src ? (
- <img src={src} alt={alt} className="w-full h-full rounded-full object-cover" />
- ) : (
- initials
+const Avatar = React.forwardRef<
+ React.ComponentRef<typeof AvatarPrimitive.Root>,
+ React.ComponentPropsWithoutRef<typeof AvatarPrimitive.Root>
+>(({ className, ...props }, ref) => (
+ <AvatarPrimitive.Root
+ ref={ref}
+ className={cn(
+ "relative flex h-10 w-10 shrink-0 overflow-hidden rounded-full",
+ className
  )}
- </div>
- )
-}
+ {...props} />
+))
+Avatar.displayName = AvatarPrimitive.Root.displayName
+
+const AvatarImage = React.forwardRef<
+ React.ComponentRef<typeof AvatarPrimitive.Image>,
+ React.ComponentPropsWithoutRef<typeof AvatarPrimitive.Image>
+>(({ className, ...props }, ref) => (
+ <AvatarPrimitive.Image
+ ref={ref}
+ className={cn("aspect-square h-full w-full", className)}
+ {...props} />
+))
+AvatarImage.displayName = AvatarPrimitive.Image.displayName
+
+const AvatarFallback = React.forwardRef<
+ React.ComponentRef<typeof AvatarPrimitive.Fallback>,
+ React.ComponentPropsWithoutRef<typeof AvatarPrimitive.Fallback>
+>(({ className, ...props }, ref) => (
+ <AvatarPrimitive.Fallback
+ ref={ref}
+ className={cn(
+ "flex h-full w-full items-center justify-center rounded-full bg-gray-100 text-gray-600",
+ className
+ )}
+ {...props} />
+))
+AvatarFallback.displayName = AvatarPrimitive.Fallback.displayName
+
+export { Avatar, AvatarImage, AvatarFallback }
