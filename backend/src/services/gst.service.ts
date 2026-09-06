@@ -1,384 +1,408 @@
-import { supabase } from "../utils/supabase";
-import { AppError, Errors } from "../utils/response";
-import { GSTReturn, Quarter } from "../types";
+import { GSTReturn } from '../types';
+import { successResponse, errorResponse } from '../utils/response';
+import { supabaseAdmin } from '../utils/storage';
 
-export class GSTService {
- private userId: string;
+// ============================================================
+// Helper: Get quarter date range
+// ============================================================
 
- constructor(userId: string) {
- this.userId = userId;
+function getQuarterDates(quarter: string): { start: string; end: string } {
+ const quarterStarts: Record<string, { month: number; day: number }> = {
+ Q1: { month: 3, day: 1 }, // Apr 1
+ Q2: { month: 6, day: 1 }, // Jul 1
+ Q3: { month: 9, day: 1 }, // Oct 1
+ Q4: { month: 0, day: 1 }, // Jan 1
+ };
+
+ const quarterEnds: Record<string, { month: number; day: number }> = {
+ Q1: { month: 5, day: 30 }, // Jun 30
+ Q2: { month: 8, day: 30 }, // Sep 30
+ Q3: { month: 11, day: 31 }, // Dec 31
+ Q4: { month: 2, day: 31 }, // Mar 31
+ };
+
+ const start = quarterStarts[quarter];
+ const end = quarterEnds[quarter];
+
+ return {
+ start: new Date(2025, start.month, start.day).toISOString().split('T')[0],
+ end: new Date(2025, end.month, end.day).toISOString().split('T')[0],
+ };
+}
+
+// ============================================================
+// Routes
+// ============================================================
+
+export async function handleGSTSummary(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const userId = req.user?.id;
+ const { business_id, financial_year, quarter } = req.query;
+
+ if (!business_id || !financial_year || !quarter) {
+ return errorResponse(res, 'VALIDATION_ERROR', 'business_id, financial_year, and quarter are required', 422);
  }
 
- /**
- * Generate GSTR-1 (outward supplies) for a quarter
- */
- async generateGSTR1(
- businessId: string,
- quarter: Quarter,
- financialYear: string
- ): Promise<GSTReturn> {
- const quarterDates = this.getQuarterDates(quarter, financialYear);
+ const { start, end } = getQuarterDates(quarter as string);
 
- // Upsert or create GST return
- const { data: existing } = await supabase
- .from("gst_returns")
- .select("*")
- .eq("business_id", businessId)
- .eq("user_id", this.userId)
- .eq("financial_year", financialYear)
- .eq("quarter", quarter)
- .single();
+ // Get invoices (outward supplies)
+ let invoicesQuery = supabaseAdmin
+ .from('invoices')
+ .select('grand_total, cgst_amount, sgst_amount, igst_amount, cess_amount, sub_total, status')
+ .eq('user_id', userId)
+ .eq('business_id', business_id)
+ .gte('invoice_date', start)
+ .lte('invoice_date', end)
+ .in('status', ['sent', 'viewed', 'partial', 'paid']);
 
- // Calculate outward supplies (invoices)
- const { data: invoices, error: invError } = await supabase
- .from("invoices")
- .select("*")
- .eq("business_id", businessId)
- .eq("user_id", this.userId)
- .gte("invoice_date", quarterDates.start)
- .lte("invoice_date", quarterDates.end)
- .neq("status", "draft")
- .neq("status", "cancelled")
- .neq("status", "void");
+ const { data: invoices, error: invError } = await invoicesQuery;
 
  if (invError) {
- throw new Error(`Failed to fetch invoices: ${invError.message}`);
+ return errorResponse(res, 'DATABASE_ERROR', invError.message, 500);
  }
 
- const totalTaxableValue = (invoices || []).reduce(
- (sum, inv) => sum + (inv.sub_total || 0),
- 0
- );
- const totalCGST = (invoices || []).reduce(
- (sum, inv) => sum + (inv.cgst_amount || 0),
- 0
- );
- const totalSGST = (invoices || []).reduce(
- (sum, inv) => sum + (inv.sgst_amount || 0),
- 0
- );
- const totalIGST = (invoices || []).reduce(
- (sum, inv) => sum + (inv.igst_amount || 0),
- 0
- );
- const totalCess = (invoices || []).reduce(
- (sum, inv) => sum + (inv.cess_amount || 0),
- 0
- );
- const b2bInvoiceCount = (invoices || []).length;
+ // Get expenses (inward supplies / ITC)
+ let expensesQuery = supabaseAdmin
+ .from('expenses')
+ .select('amount, cgst_amount, sgst_amount, igst_amount, gst_applicable, status')
+ .eq('user_id', userId)
+ .eq('business_id', business_id)
+ .gte('expense_date', start)
+ .lte('expense_date', end)
+ .is('deleted_at', null)
+ .eq('gst_applicable', true);
 
- // HSN summary
- const hsnSummary = this.buildHSNSummary(invoices || []);
+ const { data: expenses, error: expError } = await expensesQuery;
 
- const gstData = {
+ if (expError) {
+ return errorResponse(res, 'DATABASE_ERROR', expError.message, 500);
+ }
+
+ const totalTaxableValue = (invoices || []).reduce((sum, i) => sum + (i.sub_total || 0), 0);
+ const totalCGST = (invoices || []).reduce((sum, i) => sum + (i.cgst_amount || 0), 0);
+ const totalSGST = (invoices || []).reduce((sum, i) => sum + (i.sgst_amount || 0), 0);
+ const totalIGST = (invoices || []).reduce((sum, i) => sum + (i.igst_amount || 0), 0);
+ const totalCess = (invoices || []).reduce((sum, i) => sum + (i.cess_amount || 0), 0);
+
+ const inputCGST = (expenses || []).reduce((sum, e) => sum + (e.cgst_amount || 0), 0);
+ const inputSGST = (expenses || []).reduce((sum, e) => sum + (e.sgst_amount || 0), 0);
+ const inputIGST = (expenses || []).reduce((sum, e) => sum + (e.igst_amount || 0), 0);
+ const inputCess = (expenses || []).reduce((sum, e) => sum + (e.cgst_amount || 0), 0); // simplified
+
+ const netCGST = totalCGST - inputCGST;
+ const netSGST = totalSGST - inputSGST;
+ const netIGST = totalIGST - inputIGST;
+ const netPayable = netCGST + netSGST + netIGST;
+
+ return successResponse(res, {
+ financial_year,
+ quarter,
+ period: { from: start, to: end },
+ outward_supplies: {
  total_taxable_value: totalTaxableValue,
  total_cgst: totalCGST,
  total_sgst: totalSGST,
  total_igst: totalIGST,
  total_cess: totalCess,
- b2b_invoice_count: b2bInvoiceCount,
- hsn_summary: hsnSummary,
- filing_status: "draft" as const,
- quarter_start_date: quarterDates.start,
- quarter_end_date: quarterDates.end,
- };
-
- if (existing) {
- const { data, error } = await supabase
- .from("gst_returns")
- .update(gstData)
- .eq("id", existing.id)
- .eq("user_id", this.userId)
- .select()
- .single();
-
- if (error) {
- throw new Error(`Failed to update GSTR-1: ${error.message}`);
- }
- return data;
- }
-
- const { data, error } = await supabase
- .from("gst_returns")
- .insert({
- user_id: this.userId,
- business_id: businessId,
- financial_year: financialYear,
- quarter,
- ...quarterDates,
- ...gstData,
- created_at: new Date().toISOString(),
- })
- .select()
- .single();
-
- if (error) {
- throw new Error(`Failed to generate GSTR-1: ${error.message}`);
- }
-
- return data;
- }
-
- /**
- * Generate GSTR-3B (monthly summary) for a quarter
- */
- async generateGSTR3B(
- businessId: string,
- quarter: Quarter,
- financialYear: string
- ): Promise<GSTReturn> {
- // First ensure GSTR-1 is computed
- const gstr1 = await this.generateGSTR1(businessId, quarter, financialYear);
-
- // Calculate inward supplies (expenses with GST)
- const quarterDates = this.getQuarterDates(quarter, financialYear);
- const { data: expenses } = await supabase
- .from("expenses")
- .select("*")
- .eq("business_id", businessId)
- .eq("user_id", this.userId)
- .gte("expense_date", quarterDates.start)
- .lte("expense_date", quarterDates.end)
- .eq("gst_applicable", true);
-
- const inputCGST = (expenses || []).reduce((sum, e) => sum + (e.cgst_amount || 0), 0);
- const inputSGST = (expenses || []).reduce((sum, e) => sum + (e.sgst_amount || 0), 0);
- const inputIGST = (expenses || []).reduce((sum, e) => sum + (e.igst_amount || 0), 0);
- const inputCess = (expenses || []).reduce(
- (sum, e) => sum + (e.igst_amount || 0) * 0,
- 0
- );
-
- const { data, error } = await supabase
- .from("gst_returns")
- .update({
+ invoice_count: (invoices || []).length,
+ },
+ inward_supplies: {
  input_cgst: inputCGST,
  input_sgst: inputSGST,
  input_igst: inputIGST,
- input_cess: inputCess,
- })
- .eq("id", gstr1.id)
- .eq("user_id", this.userId)
- .select()
- .single();
+ expense_count: (expenses || []).length,
+ },
+ net_liability: {
+ net_cgst: netCGST,
+ net_sgst: netSGST,
+ net_igst: netIGST,
+ total_payable: netPayable,
+ },
+ });
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to generate summary', 500);
+ }
+}
+
+export async function handleListGSTReturns(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const userId = req.user?.id;
+ const { business_id, quarter } = req.query;
+
+ let query = supabaseAdmin
+ .from('gst_returns')
+ .select('*')
+ .eq('user_id', userId as string)
+ .order('quarter_start_date', { ascending: false });
+
+ if (business_id) query = query.eq('business_id', business_id as string);
+ if (quarter) query = query.eq('quarter', quarter as string);
+
+ const { data, error } = await query;
 
  if (error) {
- throw new Error(`Failed to generate GSTR-3B: ${error.message}`);
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
  }
 
- return data;
+ return successResponse(res, { items: data || [] });
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to list returns', 500);
  }
+}
 
- /**
- * List GST returns
- */
- async listGSTReturns(filters: {
- business_id?: string;
- quarter?: string;
- financial_year?: string;
- }): Promise<GSTReturn[]> {
- let query = supabase
- .from("gst_returns")
- .select("*")
- .eq("user_id", this.userId);
+export async function handleGetGSTReturn(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const { id } = req.params;
+ const userId = req.user?.id;
 
- if (filters.business_id) query = query.eq("business_id", filters.business_id);
- if (filters.quarter) query = query.eq("quarter", filters.quarter);
- if (filters.financial_year) query = query.eq("financial_year", filters.financial_year);
-
- const { data, error } = await query.order("created_at", { ascending: false });
-
- if (error) {
- throw new Error(`Failed to list GST returns: ${error.message}`);
- }
-
- return data || [];
- }
-
- /**
- * Get GST return by ID
- */
- async getGSTReturn(returnId: string): Promise<GSTReturn> {
- const { data, error } = await supabase
- .from("gst_returns")
- .select("*")
- .eq("id", returnId)
- .eq("user_id", this.userId)
+ const { data: gstReturn, error } = await supabaseAdmin
+ .from('gst_returns')
+ .select('*')
+ .eq('id', id)
+ .eq('user_id', userId)
  .single();
 
- if (error || !data) {
- throw Errors.notFound("GST return not found");
+ if (error || !gstReturn) {
+ return errorResponse(res, 'NOT_FOUND', 'GST return not found', 404);
  }
 
- return data;
+ return successResponse(res, gstReturn);
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to fetch return', 500);
  }
+}
 
- /**
- * File GST return (mark as filed)
- */
- async fileGSTReturn(
- returnId: string,
- acknowledgementNumber: string,
- filedAt?: string
- ): Promise<GSTReturn> {
- const { data, error } = await supabase
- .from("gst_returns")
+export async function handleFileGSTReturn(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const { id } = req.params;
+ const userId = req.user?.id;
+ const { acknowledgment_number } = req.body;
+
+ const { data: gstReturn, error } = await supabaseAdmin
+ .from('gst_returns')
  .update({
- filing_status: "filed",
- filed_at: filedAt || new Date().toISOString(),
- acknowledgment_number: acknowledgementNumber,
+ filing_status: 'filed',
+ filed_at: new Date().toISOString(),
+ acknowledgment_number,
+ updated_at: new Date().toISOString(),
  })
- .eq("id", returnId)
- .eq("user_id", this.userId)
+ .eq('id', id)
+ .eq('user_id', userId)
  .select()
  .single();
 
- if (error || !data) {
- throw new Error("Failed to file GST return");
+ if (error) {
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
  }
 
- return data;
+ return successResponse(res, gstReturn);
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to file return', 500);
+ }
+}
+
+export async function handleGenerateGSTR1(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const userId = req.user?.id;
+ const { business_id, financial_year, quarter } = req.body;
+
+ const { start, end } = getQuarterDates(quarter);
+
+ // Get all invoices in the period
+ const { data: invoices, error } = await supabaseAdmin
+ .from('invoices')
+ .select('*')
+ .eq('user_id', userId)
+ .eq('business_id', business_id)
+ .gte('invoice_date', start)
+ .lte('invoice_date', end)
+ .in('status', ['sent', 'viewed', 'partial', 'paid']);
+
+ if (error) {
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
  }
 
- /**
- * Get GST reconciliation data
- */
- async getReconciliation(
- businessId: string,
- quarter: Quarter,
- financialYear: string
- ): Promise<{
- outward: Record<string, unknown>;
- inward: Record<string, unknown>;
- mismatches: Array<{ type: string; description: string; amount: number }>;
- }> {
- const gstReturn = await this.getGSTReturnByPeriod(businessId, quarter, financialYear);
-
- // Fetch inward supplies
- const quarterDates = this.getQuarterDates(quarter, financialYear);
- const { data: expenses } = await supabase
- .from("expenses")
- .select("*")
- .eq("business_id", businessId)
- .eq("user_id", this.userId)
- .gte("expense_date", quarterDates.start)
- .lte("expense_date", quarterDates.end)
- .eq("gst_applicable", true);
-
- const inputCGST = (expenses || []).reduce((sum, e) => sum + (e.cgst_amount || 0), 0);
- const inputSGST = (expenses || []).reduce((sum, e) => sum + (e.sgst_amount || 0), 0);
- const inputIGST = (expenses || []).reduce((sum, e) => sum + (e.igst_amount || 0), 0);
-
- const outward = {
- total_taxable_value: gstReturn.total_taxable_value,
- total_cgst: gstReturn.total_cgst,
- total_sgst: gstReturn.total_sgst,
- total_igst: gstReturn.total_igst,
- };
-
- const inward = {
- input_cgst: inputCGST,
- input_sgst: inputSGST,
- input_igst: inputIGST,
- };
-
- const mismatches: Array<{ type: string; description: string; amount: number }> = [];
- const netCGST = gstReturn.total_cgst - inputCGST;
- const netSGST = gstReturn.total_sgst - inputSGST;
- const netIGST = gstReturn.total_igst - inputIGST;
-
- if (Math.abs(netCGST) > 1000) {
- mismatches.push({
- type: "CGST",
- description: `Net CGST liability is ${netCGST}. Verify input tax credit.`,
- amount: Math.abs(netCGST),
- });
- }
- if (Math.abs(netSGST) > 1000) {
- mismatches.push({
- type: "SGST",
- description: `Net SGST liability is ${netSGST}. Verify input tax credit.`,
- amount: Math.abs(netSGST),
- });
- }
- if (Math.abs(netIGST) > 1000) {
- mismatches.push({
- type: "IGST",
- description: `Net IGST liability is ${netIGST}. Verify input tax credit.`,
- amount: Math.abs(netIGST),
- });
- }
-
- return { outward, inward, mismatches };
- }
-
- /**
- * Get GST return by period (helper)
- */
- private async getGSTReturnByPeriod(
- businessId: string,
- quarter: Quarter,
- financialYear: string
- ): Promise<GSTReturn> {
- const { data, error } = await supabase
- .from("gst_returns")
- .select("*")
- .eq("business_id", businessId)
- .eq("user_id", this.userId)
- .eq("financial_year", financialYear)
- .eq("quarter", quarter)
- .single();
-
- if (error || !data) {
- throw Errors.notFound("GST return not found for this period");
- }
-
- return data;
- }
-
- /**
- * Get quarter date range
- */
- private getQuarterDates(quarter: Quarter, financialYear: string): { start: string; end: string } {
- const startYear = parseInt(financialYear.split("-")[0], 10);
- const quarterMonths: Record<Quarter, [number, number]> = {
- Q1: [4, 6], // Apr-Jun
- Q2: [7, 9], // Jul-Sep
- Q3: [10, 12], // Oct-Dec
- Q4: [1, 3], // Jan-Mar (next year)
- };
-
- const [startMonth, endMonth] = quarterMonths[quarter];
- const startYearAdj = quarter === "Q4" ? startYear + 1 : startYear;
- const endYearAdj = quarter === "Q4" ? startYear + 1 : startYear;
-
- return {
- start: `${startYearAdj}-${String(startMonth).padStart(2, "0")}-01`,
- end: `${endYearAdj}-${String(endMonth).padStart(2, "0")}-${new Date(endYearAdj, endMonth, 0).getDate()}`,
- };
- }
-
- /**
- * Build HSN-wise summary
- */
- private buildHSNSummary(invoices: Record<string, unknown>[]): unknown[] {
- const hsnMap: Record<string, { description: string; taxable_value: number; gst_rate: number; gst_amount: number }> = {};
-
- for (const inv of invoices) {
- const items = (inv.line_items as Array<Record<string, unknown>>) || [];
- for (const item of items) {
- const hsn = (item.hsn_code as string) || "UNCLASSIFIED";
- if (!hsnMap[hsn]) {
- hsnMap[hsn] = { description: item.description as string, taxable_value: 0, gst_rate: item.gst_rate as number, gst_amount: 0 };
- }
- hsnMap[hsn].taxable_value += (item.amount as number) || 0;
- hsnMap[hsn].gst_amount += ((item.cgst as number) || 0) + ((item.sgst as number) || 0) + ((item.igst as number) || 0);
- }
- }
-
- return Object.entries(hsnMap).map(([hsn, data]) => ({
- hsn_code: hsn,
- ...data,
+ // B2B invoices (with GSTIN)
+ const b2bInvoices = (invoices || []).filter((inv) => inv.client_gstin).map((inv) => ({
+ invoice_number: inv.invoice_number,
+ invoice_date: inv.invoice_date,
+ client_gstin: inv.client_gstin,
+ client_name: inv.client_name,
+ grand_total: inv.grand_total,
+ place_of_supply: inv.place_of_supply,
+ cgst: inv.cgst_amount,
+ sgst: inv.sgst_amount,
+ igst: inv.igst_amount,
  }));
+
+ // B2C invoices (without GSTIN)
+ const b2cInvoices = (invoices || [])
+ .filter((inv) => !inv.client_gstin)
+ .map((inv) => ({
+ invoice_number: inv.invoice_number,
+ invoice_date: inv.invoice_date,
+ grand_total: inv.grand_total,
+ place_of_supply: inv.place_of_supply,
+ }));
+
+ const totalTaxableValue = (invoices || []).reduce((sum, i) => sum + (i.sub_total || 0), 0);
+ const totalCGST = (invoices || []).reduce((sum, i) => sum + (i.cgst_amount || 0), 0);
+ const totalSGST = (invoices || []).reduce((sum, i) => sum + (i.sgst_amount || 0), 0);
+ const totalIGST = (invoices || []).reduce((sum, i) => sum + (i.igst_amount || 0), 0);
+
+ const gstr1Data = {
+ period: { financial_year, quarter, from: start, to: end },
+ b2b_invoices: b2bInvoices,
+ b2c_invoices: b2cInvoices,
+ totals: {
+ total_taxable_value: totalTaxableValue,
+ total_cgst: totalCGST,
+ total_sgst: totalSGST,
+ total_igst: totalIGST,
+ total_invoices: (invoices || []).length,
+ },
+ };
+
+ // Save as draft
+ const { data: gstReturn, error: saveError } = await supabaseAdmin
+ .from('gst_returns')
+ .upsert({
+ user_id: userId,
+ business_id,
+ financial_year,
+ quarter,
+ quarter_start_date: start,
+ quarter_end_date: end,
+ total_taxable_value: totalTaxableValue,
+ total_cgst: totalCGST,
+ total_sgst: totalSGST,
+ total_igst: totalIGST,
+ b2b_invoice_count: b2bInvoices.length,
+ filing_status: 'draft',
+ }, { onConflict: 'business_id,financial_year,quarter' })
+ .select()
+ .single();
+
+ if (saveError) {
+ return errorResponse(res, 'DATABASE_ERROR', saveError.message, 500);
+ }
+
+ return successResponse(res, {
+ gst_return_id: gstReturn.id,
+ gstr1_data: gstr1Data,
+ });
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to generate GSTR-1', 500);
+ }
+}
+
+export async function handleGenerateGSTR3B(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const userId = req.user?.id;
+ const { business_id, financial_year, quarter } = req.body;
+
+ const { start, end } = getQuarterDates(quarter);
+
+ // Outward supplies (invoices)
+ const { data: invoices } = await supabaseAdmin
+ .from('invoices')
+ .select('sub_total, cgst_amount, sgst_amount, igst_amount, cess_amount')
+ .eq('user_id', userId)
+ .eq('business_id', business_id)
+ .gte('invoice_date', start)
+ .lte('invoice_date', end)
+ .in('status', ['sent', 'viewed', 'partial', 'paid']);
+
+ // Inward supplies (expenses)
+ const { data: expenses } = await supabaseAdmin
+ .from('expenses')
+ .select('cgst_amount, sgst_amount, igst_amount, gst_applicable')
+ .eq('user_id', userId)
+ .eq('business_id', business_id)
+ .gte('expense_date', start)
+ .lte('expense_date', end)
+ .is('deleted_at', null)
+ .eq('gst_applicable', true);
+
+ const totalTaxableValue = (invoices || []).reduce((sum, i) => sum + (i.sub_total || 0), 0);
+ const outputCGST = (invoices || []).reduce((sum, i) => sum + (i.cgst_amount || 0), 0);
+ const outputSGST = (invoices || []).reduce((sum, i) => sum + (i.sgst_amount || 0), 0);
+ const outputIGST = (invoices || []).reduce((sum, i) => sum + (i.igst_amount || 0), 0);
+
+ const inputCGST = (expenses || []).reduce((sum, e) => sum + (e.cgst_amount || 0), 0);
+ const inputSGST = (expenses || []).reduce((sum, e) => sum + (e.sgst_amount || 0), 0);
+ const inputIGST = (expenses || []).reduce((sum, e) => sum + (e.igst_amount || 0), 0);
+
+ const gstr3bData = {
+ period: { financial_year, quarter, from: start, to: end },
+ outward_supplies: {
+ total_taxable_value: totalTaxableValue,
+ total_cgst: outputCGST,
+ total_sgst: outputSGST,
+ total_igst: outputIGST,
+ },
+ inward_supplies_itc: {
+ input_cgst: inputCGST,
+ input_sgst: inputSGST,
+ input_igst: inputIGST,
+ },
+ net_liability: {
+ net_cgst: outputCGST - inputCGST,
+ net_sgst: outputSGST - inputSGST,
+ net_igst: outputIGST - inputIGST,
+ total_payable: (outputCGST - inputCGST) + (outputSGST - inputSGST) + (outputIGST - inputIGST),
+ },
+ };
+
+ // Save as draft
+ const { data: gstReturn, error: saveError } = await supabaseAdmin
+ .from('gst_returns')
+ .upsert({
+ user_id: userId,
+ business_id,
+ financial_year,
+ quarter,
+ quarter_start_date: start,
+ quarter_end_date: end,
+ total_taxable_value: totalTaxableValue,
+ total_cgst: outputCGST,
+ total_sgst: outputSGST,
+ total_igst: outputIGST,
+ input_cgst: inputCGST,
+ input_sgst: inputSGST,
+ input_igst: inputIGST,
+ filing_status: 'draft',
+ }, { onConflict: 'business_id,financial_year,quarter' })
+ .select()
+ .single();
+
+ if (saveError) {
+ return errorResponse(res, 'DATABASE_ERROR', saveError.message, 500);
+ }
+
+ return successResponse(res, {
+ gst_return_id: gstReturn.id,
+ gstr3b_data: gstr3bData,
+ });
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to generate GSTR-3B', 500);
  }
 }

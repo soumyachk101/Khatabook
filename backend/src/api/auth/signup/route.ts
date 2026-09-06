@@ -1,73 +1,85 @@
-import { supabase } from "../../../utils/supabase";
-import { Errors, success, error } from "../../../utils/response";
-import { signupSchema, loginSchema } from "../../../utils/validators";
-import type { AuthenticatedRequest } from "../../../middleware/auth";
-import { authMiddleware } from "../../../middleware/auth";
-import { asyncHandler } from "../../../middleware/error-handler";
-import { NextRequest } from "next/server";
+import { Request, Response } from 'express';
+import jwt from 'jsonwebtoken';
+import { supabaseAdmin } from '../../utils/storage';
+import { successResponse, errorResponse } from '../../utils/response';
+import { signupSchema } from '../../utils/validators';
 
-// -------------------------------------------------------
-// POST /auth/signup
-// -------------------------------------------------------
-export async function POST(request: NextRequest) {
- return authMiddleware(async (req: any) => {
+const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
+
+export async function handleSignup(
+ req: Request,
+ res: Response
+): Promise<Response | void> {
  try {
- const body = await request.json();
- const validated = signupSchema.parse(body);
+ const validated = signupSchema.parse(req.body);
+ const { email, password, name, phone, language } = validated;
 
- const { data: authData, error: authError } = await supabase.auth.signUp({
- email: validated.email,
- password: validated.password,
- options: {
- data: {
- full_name: validated.name,
- phone: validated.phone,
- preferred_language: validated.language,
- },
- },
+ // Check if user already exists
+ const { data: existing } = await supabaseAdmin
+ .from('profiles')
+ .select('id')
+ .or(`email.eq.${email},phone.eq.${phone}`)
+ .limit(1);
+
+ if (existing && existing.length > 0) {
+ return errorResponse(res, 'DUPLICATE_RESOURCE', 'Email or phone already registered', 409);
+ }
+
+ // Create auth user
+ const { data: authData, error: authError } = await supabaseAdmin.auth.admin.createUser({
+ email,
+ password,
+ email_confirm: true,
+ user_metadata: { full_name: name, phone, language },
  });
 
- if (authError) {
- if (authError.message.includes("already registered")) {
- return error(req, 409, "DUPLICATE_RESOURCE", "Email already registered");
- }
- return error(req, 400, "VALIDATION_ERROR", authError.message);
+ if (authError || !authData.user) {
+ return errorResponse(res, 'AUTH_ERROR', authError?.message || 'Failed to create user', 400);
  }
 
- // The profile is created automatically via trigger, but ensure it exists
- if (authData.user) {
- await supabase.from("profiles").upsert({
+ // Create profile
+ const { data: profile, error: profileError } = await supabaseAdmin
+ .from('profiles')
+ .insert({
  id: authData.user.id,
- full_name: validated.name,
- phone: validated.phone,
- preferred_language: validated.language,
+ full_name: name,
+ phone,
+ preferred_language: language,
  email_verified: false,
  onboarding_completed: false,
- });
+ subscription_plan: 'free',
+ ai_credits_used: 0,
+ ai_credits_limit: 50,
+ })
+ .select()
+ .single();
+
+ if (profileError) {
+ return errorResponse(res, 'DATABASE_ERROR', profileError.message, 500);
  }
 
- return success(req, {
- user: {
- id: authData.user?.id,
- email: authData.user?.email,
- name: validated.name,
+ // Generate JWT
+ const token = jwt.sign(
+ { id: authData.user.id, email: authData.user.email!, phone },
+ JWT_SECRET,
+ { expiresIn: '7d' }
+ );
+
+ return successResponse(res, {
+ user: { id: authData.user.id, email: authData.user.email!, name, phone },
+ session: {
+ access_token: token,
+ expires_in: 604800,
  },
- session: authData.session ? {
- access_token: authData.session.access_token,
- refresh_token: authData.session.refresh_token,
- expires_in: authData.session.expires_in,
- } : null,
  profile: {
- onboarding_completed: false,
- plan: "free",
+ onboarding_completed: profile.onboarding_completed,
+ plan: profile.subscription_plan,
  },
  }, 201);
- } catch (err: any) {
- if (err.name === "ZodError") {
- return error(req, 422, "VALIDATION_ERROR", "Invalid input", { errors: err.errors });
+ } catch (error) {
+ if (error instanceof z.ZodError) {
+ return errorResponse(res, 'VALIDATION_ERROR', 'Invalid request body', 422, error.flatten().fieldErrors);
  }
- console.error("Signup error:", err);
- return error(req, 500, "INTERNAL_ERROR", "Signup failed");
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Signup failed', 500);
  }
- });
 }

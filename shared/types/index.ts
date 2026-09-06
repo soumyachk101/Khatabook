@@ -130,6 +130,30 @@ export interface Category {
  icon: string;
 }
 
+export interface GSTReturn {
+ id: string;
+ userId: string;
+ businessId: string;
+ financialYear: string;
+ quarter: 'Q1' | 'Q2' | 'Q3' | 'Q4';
+ quarterStartDate: Date | string;
+ quarterEndDate: Date | string;
+ totalTaxableValue: number;
+ totalCgst: number;
+ totalSgst: number;
+ totalIgst: number;
+ inputCgst: number;
+ inputSgst: number;
+ inputIgst: number;
+ netCgst: number;
+ netSgst: number;
+ netIgst: number;
+ netLiability: number;
+ filingStatus: 'draft' | 'ready_to_file' | 'filed' | 'amended';
+ filedAt?: Date | string | null;
+ createdAt: Date | string;
+}
+
 export interface Transaction {
  id: string;
  type: 'receipt' | 'invoice' | 'expense';

@@ -1,0 +1,1 @@
+export { handleMe } from './route';

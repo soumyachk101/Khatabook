@@ -1,290 +1,612 @@
-import { supabase } from "../utils/supabase";
-import { Storage, BUCKETS } from "../utils/storage";
-import { uuid } from "uuid";
-import { AppError, Errors } from "../utils/response";
-import { Invoice, InvoiceStatus, AuthenticatedUser, CreateInvoiceRequest } from "../types";
-import { createInvoiceSchema } from "../utils/validators";
+import { PDFDocument, StandardFonts, rgb } from 'pdf-lib';
+import { Invoice, InvoiceLineItem } from '../types';
+import { successResponse, errorResponse } from '../utils/response';
+import { supabaseAdmin } from '../utils/storage';
+import { AppError } from '../middleware/error-handler';
+import { invoiceCreateSchema } from '../utils/validators';
+import { z } from 'zod';
 
-export class InvoiceService {
- private userId: string;
+// ============================================================
+// Invoice Number Generation
+// ============================================================
 
- constructor(userId: string) {
- this.userId = userId;
- }
+async function getNextInvoiceNumber(businessId: string): Promise<string> {
+ // Use atomic increment
+ const { data, error } = await supabaseAdmin.rpc('increment_invoice_counter', {
+ p_business_id: businessId,
+ });
 
- /**
- * Generate the next invoice number for a business
- */
- async getNextInvoiceNumber(businessId: string, prefix = "INV"): Promise<string> {
- // Try to get the counter atomically
- const { data: business, error: fetchError } = await supabase
- .from("businesses")
- .select("invoice_number_counter, default_invoice_prefix")
- .eq("id", businessId)
- .eq("owner_id", this.userId)
+ if (error || !data) {
+ // Fallback: read counter and update
+ const { data: business } = await supabaseAdmin
+ .from('businesses')
+ .select('invoice_number_counter, default_invoice_prefix')
+ .eq('id', businessId)
  .single();
 
- if (fetchError || !business) {
- throw Errors.notFound("Business not found");
+ const prefix = business?.default_invoice_prefix || 'INV';
+ const nextNumber = (business?.invoice_number_counter || 0) + 1;
+
+ await supabaseAdmin
+ .from('businesses')
+ .update({ invoice_number_counter: nextNumber })
+ .eq('id', businessId);
+
+ return `${prefix}-${String(nextNumber).padStart(4, '0')}`;
  }
 
- // Use a more robust approach — count existing invoices for this business
- const { count } = await supabase
- .from("invoices")
- .select("*", { count: "exact", head: true })
- .eq("business_id", businessId)
- .eq("user_id", this.userId);
+ return data;
+}
 
- const nextNumber = (count || 0) + 1;
- const invoicePrefix = business.default_invoice_prefix || prefix;
- return `${invoicePrefix}-${String(nextNumber).padStart(3, "0")}`;
+// ============================================================
+// PDF Generation
+// ============================================================
+
+async function generateInvoicePDF(invoice: Invoice, business: any): Promise<Buffer> {
+ const pdfDoc = await PDFDocument.create();
+ const page = pdfDoc.addPage([595.28, 841.89]); // A4
+ const font = await pdfDoc.embedFont(StandardFonts.Helvetica);
+ const boldFont = await pdfDoc.embedFont(StandardFonts.HelveticaBold);
+
+ const { width, height } = page.getSize();
+ let y = height - 50;
+
+ // Header - Business name
+ page.drawText(business.name || 'Business Name', {
+ x: 50,
+ y,
+ size: 18,
+ font: boldFont,
+ color: rgb(0.1, 0.1, 0.1),
+ });
+ y -= 20;
+
+ if (business.address_line1) {
+ page.drawText(business.address_line1, { x: 50, y, size: 9, font });
+ y -= 12;
+ }
+ if (business.city) {
+ page.drawText(`${business.city}, ${business.state} - ${business.pincode || ''}`, {
+ x: 50,
+ y,
+ size: 9,
+ font,
+ });
+ y -= 12;
+ }
+ if (business.gstin) {
+ page.drawText(`GSTIN: ${business.gstin}`, { x: 50, y, size: 9, font });
+ y -= 12;
  }
 
- /**
- * Create a new invoice
- */
- async createInvoice(input: CreateInvoiceRequest): Promise<InvoiceType> {
+ // TAX INVOICE title
+ page.drawText('TAX INVOICE', {
+ x: width - 200,
+ y: height - 50,
+ size: 18,
+ font: boldFont,
+ color: rgb(0.1, 0.1, 0.1),
+ });
+
+ y = height - 130;
+
+ // Invoice details (right side)
+ page.drawText(`Invoice #: ${invoice.invoice_number}`, {
+ x: width - 200,
+ y: y,
+ size: 10,
+ font: boldFont,
+ });
+ y -= 14;
+ page.drawText(`Date: ${invoice.invoice_date}`, {
+ x: width - 200,
+ y: y,
+ size: 10,
+ font,
+ });
+ y -= 14;
+ page.drawText(`Due: ${invoice.due_date}`, {
+ x: width - 200,
+ y: y,
+ size: 10,
+ font,
+ });
+
+ // Bill To section
+ y = height - 160;
+ page.drawText('BILL TO', { x: 50, y, size: 10, font: boldFont });
+ y -= 14;
+ page.drawText(invoice.client_name, { x: 50, y, size: 11, font: boldFont });
+ y -= 14;
+ if (invoice.client_email) {
+ page.drawText(invoice.client_email, { x: 50, y, size: 9, font });
+ y -= 12;
+ }
+ if (invoice.client_gstin) {
+ page.drawText(`GSTIN: ${invoice.client_gstin}`, { x: 50, y, size: 9, font });
+ y -= 12;
+ }
+
+ y -= 20;
+
+ // Line items header
+ page.drawLine({
+ start: { x: 50, y },
+ end: { x: width - 50, y },
+ thickness: 1,
+ color: rgb(0, 0, 0),
+ });
+ y -= 16;
+
+ page.drawText('#', { x: 50, y, size: 9, font: boldFont });
+ page.drawText('Description', { x: 70, y, size: 9, font: boldFont });
+ page.drawText('Qty', { x: 280, y, size: 9, font: boldFont });
+ page.drawText('Rate', { x: 320, y, size: 9, font: boldFont });
+ page.drawText('GST%', { x: 380, y, size: 9, font: boldFont });
+ page.drawText('Total', { x: 470, y, size: 9, font: boldFont });
+
+ y -= 4;
+ page.drawLine({
+ start: { x: 50, y },
+ end: { x: width - 50, y },
+ thickness: 1,
+ color: rgb(0, 0, 0),
+ });
+ y -= 16;
+
+ // Line items
+ invoice.line_items.forEach((item, i) => {
+ page.drawText(String(i + 1), { x: 50, y, size: 9, font });
+ page.drawText(item.description.substring(0, 30), { x: 70, y, size: 9, font });
+ page.drawText(String(item.quantity), { x: 280, y, size: 9, font });
+ page.drawText(`₹${item.unit_price.toFixed(2)}`, { x: 320, y, size: 9, font });
+ page.drawText(`${item.gst_rate}%`, { x: 380, y, size: 9, font });
+ page.drawText(`₹${item.total.toFixed(2)}`, { x: 470, y, size: 9, font });
+ y -= 16;
+ });
+
+ // Totals
+ y -= 20;
+ const totalsX = width - 200;
+ page.drawText('Subtotal:', { x: totalsX, y, size: 10, font });
+ page.drawText(`₹${invoice.sub_total.toFixed(2)}`, {
+ x: totalsX + 80,
+ y,
+ size: 10,
+ font,
+ });
+ y -= 14;
+
+ if (invoice.cgst_amount > 0) {
+ page.drawText('CGST:', { x: totalsX, y, size: 10, font });
+ page.drawText(`₹${invoice.cgst_amount.toFixed(2)}`, {
+ x: totalsX + 80,
+ y,
+ size: 10,
+ font,
+ });
+ y -= 14;
+ }
+ if (invoice.sgst_amount > 0) {
+ page.drawText('SGST:', { x: totalsX, y, size: 10, font });
+ page.drawText(`₹${invoice.sgst_amount.toFixed(2)}`, {
+ x: totalsX + 80,
+ y,
+ size: 10,
+ font,
+ });
+ y -= 14;
+ }
+ if (invoice.igst_amount > 0) {
+ page.drawText('IGST:', { x: totalsX, y, size: 10, font });
+ page.drawText(`₹${invoice.igst_amount.toFixed(2)}`, {
+ x: totalsX + 80,
+ y,
+ size: 10,
+ font,
+ });
+ y -= 14;
+ }
+ if (invoice.discount_amount > 0) {
+ page.drawText('Discount:', { x: totalsX, y, size: 10, font });
+ page.drawText(`-₹${invoice.discount_amount.toFixed(2)}`, {
+ x: totalsX + 80,
+ y,
+ size: 10,
+ font,
+ });
+ y -= 14;
+ }
+
+ y -= 4;
+ page.drawLine({
+ start: { x: totalsX, y },
+ end: { x: width - 50, y },
+ thickness: 1,
+ color: rgb(0, 0, 0),
+ });
+ y -= 16;
+
+ page.drawText('GRAND TOTAL:', { x: totalsX, y, size: 12, font: boldFont });
+ page.drawText(`₹${invoice.grand_total.toFixed(2)}`, {
+ x: totalsX + 80,
+ y,
+ size: 12,
+ font: boldFont,
+ });
+
+ // Notes & Terms
+ y -= 60;
+ if (invoice.notes) {
+ page.drawText('Notes:', { x: 50, y, size: 10, font: boldFont });
+ y -= 12;
+ page.drawText(invoice.notes, { x: 50, y, size: 9, font, maxWidth: width - 100 });
+ y -= 30;
+ }
+
+ if (invoice.terms_and_conditions) {
+ page.drawText('Terms & Conditions:', { x: 50, y, size: 10, font: boldFont });
+ y -= 12;
+ page.drawText(invoice.terms_and_conditions, {
+ x: 50,
+ y,
+ size: 8,
+ font,
+ maxWidth: width - 100,
+ });
+ }
+
+ const pdfBytes = await pdfDoc.save();
+ return Buffer.from(pdfBytes);
+}
+
+// ============================================================
+// Routes
+// ============================================================
+
+export async function handleCreateInvoice(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const userId = req.user?.id;
+ if (!userId) {
+ return errorResponse(res, 'AUTH_REQUIRED', 'Authentication required', 401);
+ }
+
  // Validate input
- const validated = createInvoiceSchema.parse(input);
+ const validated = invoiceCreateSchema.parse(req.body);
 
- // Auto-generate invoice number if not provided
+ // Generate invoice number if not provided
  let invoiceNumber = validated.invoice_number;
  if (!invoiceNumber) {
- invoiceNumber = await this.getNextInvoiceNumber(validated.business_id);
+ invoiceNumber = await getNextInvoiceNumber(validated.business_id);
  }
 
- // If source_type is receipt_scan, verify the receipt exists
- if (validated.source_type === "receipt_scan") {
- // No receipt_id in this schema version, so skip
- }
-
- const { data, error } = await supabase
- .from("invoices")
+ // Create invoice
+ const { data: invoice, error } = await supabaseAdmin
+ .from('invoices')
  .insert({
- user_id: this.userId,
- business_id: validated.business_id,
+ ...validated,
+ user_id: userId,
  invoice_number: invoiceNumber,
- invoice_date: validated.invoice_date || new Date().toISOString().split("T")[0],
- due_date: validated.due_date,
- client_name: validated.client_name,
- client_email: validated.client_email,
- client_phone: validated.client_phone,
- client_billing_address: validated.client_billing_address || {},
- client_shipping_address: validated.client_shipping_address || {},
- client_gstin: validated.client_gstin,
- place_of_supply: validated.place_of_supply,
- line_items: validated.line_items,
- sub_total: validated.subtotal,
- cgst_amount: validated.cgst_amount || 0,
- sgst_amount: validated.sgst_amount || 0,
- igst_amount: validated.igst_amount || 0,
- cess_amount: validated.cess_amount || 0,
- discount_amount: validated.discount_amount || 0,
- round_off: validated.round_off || 0,
- grand_total: validated.grand_total,
- reverse_charge: validated.reverse_charge || false,
- notes: validated.notes,
- terms_and_conditions: validated.terms_and_conditions,
- status: validated.source_type === "manual" ? "draft" : "draft",
- source_type: validated.source_type || "manual",
- created_at: new Date().toISOString(),
+ invoice_date: validated.invoice_date || new Date().toISOString().split('T')[0],
  })
  .select()
  .single();
 
  if (error) {
- if (error.code === "23505") {
- throw Errors.conflict("Invoice with this number already exists for this business");
+ if (error.code === '23505') {
+ return errorResponse(res, 'DUPLICATE_RESOURCE', 'Invoice number already exists for this business', 409);
  }
- throw new Error(`Failed to create invoice: ${error.message}`);
- }
-
- return data;
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
  }
 
- /**
- * List invoices with filters
- */
- async listInvoices(filters: {
- business_id?: string;
- status?: string;
- client_gstin?: string;
- from?: string;
- to?: string;
- min_amount?: number;
- max_amount?: number;
- search?: string;
- page: number;
- limit: number;
- sort?: string;
- order?: "asc" | "desc";
- }): Promise<{ items: InvoiceType[]; pagination: { page: number; limit: number; total: number; pages: number } }> {
- let query = supabase
- .from("invoices")
- .select("*", { count: "exact" })
- .eq("user_id", this.userId);
+ return successResponse(res, invoice, 201);
+ } catch (error) {
+ if (error instanceof z.ZodError) {
+ return errorResponse(res, 'VALIDATION_ERROR', 'Invalid request body', 422, error.flatten().fieldErrors);
+ }
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to create invoice', 500);
+ }
+}
 
- if (filters.business_id) query = query.eq("business_id", filters.business_id);
- if (filters.status) query = query.eq("status", filters.status);
- if (filters.client_gstin) query = query.eq("client_gstin", filters.client_gstin);
- if (filters.from) query = query.gte("invoice_date", filters.from);
- if (filters.to) query = query.lte("invoice_date", filters.to);
- if (filters.min_amount) query = query.gte("grand_total", filters.min_amount);
- if (filters.max_amount) query = query.lte("grand_total", filters.max_amount);
- if (filters.search) {
- // Search in invoice_number or client_name
- query = query.or(
- `invoice_number.ilike.%${filters.search}%,client_name.ilike.%${filters.search}%`
- );
+export async function handleListInvoices(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const userId = req.user?.id;
+ const {
+ page = '1',
+ limit = '20',
+ business_id,
+ status,
+ client_gstin,
+ from,
+ to,
+ min_amount,
+ max_amount,
+ search,
+ sort = 'invoice_date',
+ order = 'desc',
+ } = req.query;
+
+ const pageNum = parseInt(page as string, 10);
+ const limitNum = Math.min(parseInt(limit as string, 10), 100);
+
+ let query = supabaseAdmin
+ .from('invoices')
+ .select('*', { count: 'exact' })
+ .eq('user_id', userId as string)
+ .order(sort as string, { ascending: order === 'asc' });
+
+ if (business_id) query = query.eq('business_id', business_id as string);
+ if (status) query = query.eq('status', status as string);
+ if (client_gstin) query = query.eq('client_gstin', client_gstin as string);
+ if (from) query = query.gte('invoice_date', from as string);
+ if (to) query = query.lte('invoice_date', to as string);
+ if (min_amount) query = query.gte('grand_total', parseFloat(min_amount as string));
+ if (max_amount) query = query.lte('grand_total', parseFloat(max_amount as string));
+ if (search) {
+ query = query.or(`invoice_number.ilike.%${search}%,client_name.ilike.%${search}%`);
  }
 
- const sortField = filters.sort || "invoice_date";
- query = query.order(sortField, { ascending: filters.order === "asc" });
+ const fromIdx = (pageNum - 1) * limitNum;
+ const toIdx = fromIdx + limitNum - 1;
 
- const from = (filters.page - 1) * filters.limit;
- const to = from + filters.limit - 1;
-
- const { data, error, count } = await query.range(from, to);
+ const { data, error, count } = await query.range(fromIdx, toIdx);
 
  if (error) {
- throw new Error(`Failed to list invoices: ${error.message}`);
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
  }
 
- return {
+ return successResponse(res, {
  items: data || [],
  pagination: {
- page: filters.page,
- limit: filters.limit,
+ page: pageNum,
+ limit: limitNum,
  total: count || 0,
- pages: Math.ceil((count || 0) / filters.limit),
+ pages: Math.ceil((count || 0) / limitNum),
  },
- };
+ });
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to list invoices', 500);
  }
+}
 
- /**
- * Get invoice by ID
- */
- async getInvoice(invoiceId: string): Promise<InvoiceType> {
- const { data, error } = await supabase
- .from("invoices")
- .select("*")
- .eq("id", invoiceId)
- .eq("user_id", this.userId)
+export async function handleGetInvoice(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const { id } = req.params;
+ const userId = req.user?.id;
+
+ const { data: invoice, error } = await supabaseAdmin
+ .from('invoices')
+ .select('*')
+ .eq('id', id)
+ .eq('user_id', userId)
  .single();
 
- if (error || !data) {
- throw Errors.notFound("Invoice not found");
+ if (error || !invoice) {
+ return errorResponse(res, 'NOT_FOUND', 'Invoice not found', 404);
  }
 
- return data;
+ return successResponse(res, invoice);
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to fetch invoice', 500);
  }
+}
 
- /**
- * Update invoice
- */
- async updateInvoice(
- invoiceId: string,
- updates: Partial<InvoiceType>
- ): Promise<InvoiceType> {
- // Prevent changing invoice_number or business_id
- delete (updates as Record<string, unknown>).invoice_number;
- delete (updates as Record<string, unknown>).business_id;
+export async function handleUpdateInvoice(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const { id } = req.params;
+ const userId = req.user?.id;
 
- const { data, error } = await supabase
- .from("invoices")
- .update(updates)
- .eq("id", invoiceId)
- .eq("user_id", this.userId)
- .select()
+ // Check if invoice exists
+ const { data: existing, error: fetchError } = await supabaseAdmin
+ .from('invoices')
+ .select('*')
+ .eq('id', id)
+ .eq('user_id', userId)
  .single();
 
- if (error) {
- if (error.code === "23505") {
- throw Errors.conflict("Invoice number already exists");
- }
- throw new Error(`Failed to update invoice: ${error.message}`);
+ if (fetchError || !existing) {
+ return errorResponse(res, 'NOT_FOUND', 'Invoice not found', 404);
  }
 
- if (!data) {
- throw Errors.notFound("Invoice not found");
- }
+ // Don't allow changing invoice_number or business_id after creation
+ delete req.body.invoice_number;
+ delete req.body.business_id;
 
- return data;
- }
-
- /**
- * Delete invoice (only drafts allowed)
- */
- async deleteInvoice(invoiceId: string): Promise<void> {
- const { data: invoice } = await supabase
- .from("invoices")
- .select("status")
- .eq("id", invoiceId)
- .eq("user_id", this.userId)
- .single();
-
- if (!invoice) {
- throw Errors.notFound("Invoice not found");
- }
-
- if (invoice.status !== "draft") {
- throw Errors.conflict("Cannot delete invoice that is not in draft status");
- }
-
- const { error } = await supabase
- .from("invoices")
- .delete()
- .eq("id", invoiceId)
- .eq("user_id", this.userId);
-
- if (error) {
- throw new Error(`Failed to delete invoice: ${error.message}`);
- }
- }
-
- /**
- * Mark invoice as sent
- */
- async sendInvoice(
- invoiceId: string,
- _channel: string,
- _recipient: string
- ): Promise<InvoiceType> {
- const { data, error } = await supabase
- .from("invoices")
+ const { data: invoice, error } = await supabaseAdmin
+ .from('invoices')
  .update({
- status: "sent",
- sent_at: new Date().toISOString(),
+ ...req.body,
+ updated_at: new Date().toISOString(),
  })
- .eq("id", invoiceId)
- .eq("user_id", this.userId)
+ .eq('id', id)
  .select()
  .single();
 
- if (error || !data) {
- throw new Error("Failed to send invoice");
+ if (error) {
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
  }
 
- // TODO: Trigger email/WhatsApp notification via notification service
+ return successResponse(res, invoice);
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to update invoice', 500);
+ }
+}
 
- return data;
+export async function handleDeleteInvoice(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const { id } = req.params;
+ const userId = req.user?.id;
+
+ // Check if invoice exists and is draft
+ const { data: existing, error: fetchError } = await supabaseAdmin
+ .from('invoices')
+ .select('status')
+ .eq('id', id)
+ .eq('user_id', userId)
+ .single();
+
+ if (fetchError || !existing) {
+ return errorResponse(res, 'NOT_FOUND', 'Invoice not found', 404);
  }
 
- /**
- * Get invoice counters for a business
- */
- async getInvoiceCounters(businessId: string): Promise<{ series: string; last_number: number; next_number: number }> {
- const { count } = await supabase
- .from("invoices")
- .select("*", { count: "exact", head: true })
- .eq("business_id", businessId)
- .eq("user_id", this.userId);
+ if (existing.status !== 'draft') {
+ return errorResponse(res, 'CONFLICT', 'Only draft invoices can be deleted', 409);
+ }
 
- const lastNumber = count || 0;
- return {
- series: "INV",
- last_number: lastNumber,
- next_number: lastNumber + 1,
- };
+ const { error } = await supabaseAdmin
+ .from('invoices')
+ .delete()
+ .eq('id', id);
+
+ if (error) {
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
+ }
+
+ return successResponse(res, { message: 'Invoice deleted successfully' });
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to delete invoice', 500);
+ }
+}
+
+export async function handleSendInvoice(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const { id } = req.params;
+ const userId = req.user?.id;
+ const { channel, recipient, message } = req.body;
+
+ // Get invoice
+ const { data: invoice, error: fetchError } = await supabaseAdmin
+ .from('invoices')
+ .select('*')
+ .eq('id', id)
+ .eq('user_id', userId)
+ .single();
+
+ if (fetchError || !invoice) {
+ return errorResponse(res, 'NOT_FOUND', 'Invoice not found', 404);
+ }
+
+ // Generate PDF if not already generated
+ let pdfUrl = invoice.pdf_url;
+ if (!pdfUrl) {
+ // Get business info
+ const { data: business } = await supabaseAdmin
+ .from('businesses')
+ .select('*')
+ .eq('id', invoice.business_id)
+ .single();
+
+ const pdfBuffer = await generateInvoicePDF(invoice, business);
+
+ // Upload PDF to storage
+ const fileName = `invoice-${invoice.invoice_number}-${Date.now()}.pdf`;
+ const filePath = `${userId}/${fileName}`;
+
+ const { data: upload, error: uploadError } = await supabaseAdmin.storage
+ .from('invoices')
+ .upload(filePath, pdfBuffer, {
+ contentType: 'application/pdf',
+ upsert: false,
+ });
+
+ if (uploadError) {
+ return errorResponse(res, 'STORAGE_ERROR', uploadError.message, 500);
+ }
+
+ const {
+ data: { publicUrl },
+ } = supabaseAdmin.storage.from('invoices').getPublicUrl(upload.path);
+
+ pdfUrl = publicUrl;
+
+ // Save PDF URL
+ await supabaseAdmin
+ .from('invoices')
+ .update({ pdf_url: pdfUrl })
+ .eq('id', id);
+ }
+
+ // Send via channel
+ // TODO: Implement actual email/WhatsApp sending
+ console.log(`[Invoice] Sending invoice ${id} via ${channel} to ${recipient}`);
+
+ // Update status
+ const { data: updated, error } = await supabaseAdmin
+ .from('invoices')
+ .update({
+ status: 'sent',
+ sent_at: new Date().toISOString(),
+ updated_at: new Date().toISOString(),
+ })
+ .eq('id', id)
+ .select()
+ .single();
+
+ if (error) {
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
+ }
+
+ return successResponse(res, {
+ ...updated,
+ pdf_url: pdfUrl,
+ message: `Invoice sent via ${channel}`,
+ });
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to send invoice', 500);
+ }
+}
+
+export async function handleGetInvoicePDF(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const { id } = req.params;
+ const userId = req.user?.id;
+
+ const { data: invoice, error: fetchError } = await supabaseAdmin
+ .from('invoices')
+ .select('*')
+ .eq('id', id)
+ .eq('user_id', userId)
+ .single();
+
+ if (fetchError || !invoice) {
+ return errorResponse(res, 'NOT_FOUND', 'Invoice not found', 404);
+ }
+
+ // Get business
+ const { data: business } = await supabaseAdmin
+ .from('businesses')
+ .select('*')
+ .eq('id', invoice.business_id)
+ .single();
+
+ // Generate PDF
+ const pdfBuffer = await generateInvoicePDF(invoice, business);
+
+ res.setHeader('Content-Type', 'application/pdf');
+ res.setHeader('Content-Disposition', `attachment; filename="invoice-${invoice.invoice_number}.pdf"`);
+ res.send(pdfBuffer);
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to generate PDF', 500);
  }
 }

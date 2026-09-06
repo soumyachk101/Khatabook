@@ -1,202 +1,339 @@
-import { supabase } from "../utils/supabase";
-import { Errors } from "../utils/response";
-import { CreateExpenseInput } from "../utils/validators";
-import { Expense } from "../types";
+import { Expense } from '../types';
+import { successResponse, errorResponse, paginatedResponse } from '../utils/response';
+import { supabaseAdmin } from '../utils/storage';
+import { expenseCreateSchema } from '../utils/validators';
+import { z } from 'zod';
+import { parse } from 'csv-parse/sync';
 
-export class ExpenseService {
- private userId: string;
+// ============================================================
+// Routes
+// ============================================================
 
- constructor(userId: string) {
- this.userId = userId;
- }
+export async function handleCreateExpense(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const userId = req.user?.id;
+ const validated = expenseCreateSchema.parse(req.body);
 
- /**
- * Create expense
- */
- async createExpense(input: CreateExpenseInput): Promise<Expense> {
- const { data, error } = await supabase
- .from("expenses")
+ const { data: expense, error } = await supabaseAdmin
+ .from('expenses')
  .insert({
- user_id: this.userId,
- business_id: input.business_id,
- description: input.description,
- category_id: input.category_id,
- amount: input.amount,
- expense_date: input.expense_date || new Date().toISOString().split("T")[0],
- payment_date: input.payment_date,
- payment_method: input.payment_method,
- gst_applicable: input.gst_applicable ?? true,
- gst_rate: input.gst_rate || 0,
- cgst_amount: input.cgst_amount || 0,
- sgst_amount: input.sgst_amount || 0,
- igst_amount: input.igst_amount || 0,
- hsn_code: input.hsn_code,
- vendor_name: input.vendor_name,
- vendor_gstin: input.vendor_gstin,
- tds_deducted: input.tds_deducted || 0,
- notes: input.notes,
- tags: input.tags || [],
- attachment_urls: input.attachment_urls || [],
- source_type: input.source_type || "manual",
- receipt_id: input.receipt_id,
- created_at: new Date().toISOString(),
+ ...validated,
+ user_id: userId,
  })
  .select()
  .single();
 
  if (error) {
- throw new Error(`Failed to create expense: ${error.message}`);
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
  }
 
- return data;
+ return successResponse(res, expense, 201);
+ } catch (error) {
+ if (error instanceof z.ZodError) {
+ return errorResponse(res, 'VALIDATION_ERROR', 'Invalid request body', 422, error.flatten().fieldErrors);
  }
-
- /**
- * List expenses with filters
- */
- async listExpenses(filters: {
- business_id?: string;
- category_id?: string;
- payment_method?: string;
- vendor?: string;
- search?: string;
- from?: string;
- to?: string;
- page: number;
- limit: number;
- sort?: string;
- order?: "asc" | "desc";
- }): Promise<{ items: Expense[]; pagination: { page: number; limit: number; total: number; pages: number } }> {
- let query = supabase
- .from("expenses")
- .select("*", { count: "exact" })
- .eq("user_id", this.userId)
- .is("deleted_at", null);
-
- if (filters.business_id) query = query.eq("business_id", filters.business_id);
- if (filters.category_id) query = query.eq("category_id", filters.category_id);
- if (filters.payment_method) query = query.eq("payment_method", filters.payment_method);
- if (filters.vendor) query = query.ilike("vendor_name", `%${filters.vendor}%`);
- if (filters.from) query = query.gte("expense_date", filters.from);
- if (filters.to) query = query.lte("expense_date", filters.to);
- if (filters.search) {
- query = query.or(
- `description.ilike.%${filters.search}%,vendor_name.ilike.%${filters.search}%`
- );
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to create expense', 500);
  }
+}
 
- const sortField = filters.sort || "expense_date";
- query = query.order(sortField, { ascending: filters.order === "asc" });
+export async function handleListExpenses(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const userId = req.user?.id;
+ const {
+ page = '1',
+ limit = '20',
+ business_id,
+ category_id,
+ from,
+ to,
+ min_amount,
+ max_amount,
+ payment_method,
+ sort = 'expense_date',
+ order = 'desc',
+ } = req.query;
 
- const from = (filters.page - 1) * filters.limit;
- const to = from + filters.limit - 1;
+ const pageNum = parseInt(page as string, 10);
+ const limitNum = Math.min(parseInt(limit as string, 10), 100);
 
- const { data, error, count } = await query.range(from, to);
+ let query = supabaseAdmin
+ .from('expenses')
+ .select('*', { count: 'exact' })
+ .eq('user_id', userId as string)
+ .is('deleted_at', null)
+ .order(sort as string, { ascending: order === 'asc' });
+
+ if (business_id) query = query.eq('business_id', business_id as string);
+ if (category_id) query = query.eq('category_id', category_id as string);
+ if (from) query = query.gte('expense_date', from as string);
+ if (to) query = query.lte('expense_date', to as string);
+ if (min_amount) query = query.gte('amount', parseFloat(min_amount as string));
+ if (max_amount) query = query.lte('amount', parseFloat(max_amount as string));
+ if (payment_method) query = query.eq('payment_method', payment_method as string);
+
+ const fromIdx = (pageNum - 1) * limitNum;
+ const toIdx = fromIdx + limitNum - 1;
+
+ const { data, error, count } = await query.range(fromIdx, toIdx);
 
  if (error) {
- throw new Error(`Failed to list expenses: ${error.message}`);
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
  }
 
- return {
- items: data || [],
- pagination: {
- page: filters.page,
- limit: filters.limit,
- total: count || 0,
- pages: Math.ceil((count || 0) / filters.limit),
- },
- };
+ return paginatedResponse(res, data || [], count || 0, pageNum, limitNum);
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to list expenses', 500);
  }
+}
 
- /**
- * Get expense by ID
- */
- async getExpense(expenseId: string): Promise<Expense> {
- const { data, error } = await supabase
- .from("expenses")
- .select("*")
- .eq("id", expenseId)
- .eq("user_id", this.userId)
- .is("deleted_at", null)
+export async function handleGetExpense(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const { id } = req.params;
+ const userId = req.user?.id;
+
+ const { data: expense, error } = await supabaseAdmin
+ .from('expenses')
+ .select('*')
+ .eq('id', id)
+ .eq('user_id', userId)
+ .is('deleted_at', null)
  .single();
 
- if (error || !data) {
- throw Errors.notFound("Expense not found");
+ if (error || !expense) {
+ return errorResponse(res, 'NOT_FOUND', 'Expense not found', 404);
  }
 
- return data;
+ return successResponse(res, expense);
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to fetch expense', 500);
  }
+}
 
- /**
- * Update expense
- */
- async updateExpense(expenseId: string, updates: Partial<Expense>): Promise<Expense> {
- const { data, error } = await supabase
- .from("expenses")
- .update({ ...updates, updated_at: new Date().toISOString() })
- .eq("id", expenseId)
- .eq("user_id", this.userId)
- .is("deleted_at", null)
+export async function handleUpdateExpense(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const { id } = req.params;
+ const userId = req.user?.id;
+
+ const { data: expense, error } = await supabaseAdmin
+ .from('expenses')
+ .update({
+ ...req.body,
+ updated_at: new Date().toISOString(),
+ })
+ .eq('id', id)
+ .eq('user_id', userId)
  .select()
  .single();
 
  if (error) {
- throw new Error(`Failed to update expense: ${error.message}`);
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
  }
 
- if (!data) {
- throw Errors.notFound("Expense not found");
+ return successResponse(res, expense);
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to update expense', 500);
  }
+}
 
- return data;
- }
+export async function handleDeleteExpense(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const { id } = req.params;
+ const userId = req.user?.id;
 
- /**
- * Soft delete expense
- */
- async deleteExpense(expenseId: string): Promise<void> {
- const { error } = await supabase
- .from("expenses")
- .update({ deleted_at: new Date().toISOString() })
- .eq("id", expenseId)
- .eq("user_id", this.userId)
- .is("deleted_at", null);
+ // Soft delete
+ const { error } = await supabaseAdmin
+ .from('expenses')
+ .update({
+ deleted_at: new Date().toISOString(),
+ updated_at: new Date().toISOString(),
+ })
+ .eq('id', id)
+ .eq('user_id', userId);
 
  if (error) {
- throw new Error(`Failed to delete expense: ${error.message}`);
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
  }
+
+ return successResponse(res, { message: 'Expense deleted successfully' });
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to delete expense', 500);
  }
+}
 
- /**
- * Get expense summary for a period
- */
- async getExpenseSummary(filters: {
- business_id?: string;
- from?: string;
- to?: string;
- }): Promise<{ total: number; count: number; by_category: Record<string, { amount: number; count: number }> }> {
- let query = supabase
- .from("expenses")
- .select("amount, category_id", { count: "exact" })
- .eq("user_id", this.userId)
- .is("deleted_at", null);
+export async function handleExpenseSummary(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const userId = req.user?.id;
+ const { business_id, from, to } = req.query;
 
- if (filters.business_id) query = query.eq("business_id", filters.business_id);
- if (filters.from) query = query.gte("expense_date", filters.from);
- if (filters.to) query = query.lte("expense_date", filters.to);
+ const startDate = from || new Date(new Date().getFullYear(), new Date().getMonth(), 1).toISOString().split('T')[0];
+ const endDate = to || new Date().toISOString().split('T')[0];
 
- const { data, error, count } = await query;
+ let query = supabaseAdmin
+ .from('expenses')
+ .select('amount, category_id, expense_date')
+ .eq('user_id', userId as string)
+ .is('deleted_at', null)
+ .gte('expense_date', startDate)
+ .lte('expense_date', endDate);
+
+ if (business_id) query = query.eq('business_id', business_id as string);
+
+ const { data: expenses, error } = await query;
 
  if (error) {
- throw new Error(`Failed to get expense summary: ${error.message}`);
+ return errorResponse(res, 'DATABASE_ERROR', error.message, 500);
  }
 
- const total = (data || []).reduce((sum, e) => sum + (e.amount || 0), 0);
+ const total = (expenses || []).reduce((sum, e) => sum + (e.amount || 0), 0);
+ const count = (expenses || []).length;
 
- return {
+ // Group by category
+ const byCategory: Record<string, { total: number; count: number }> = {};
+ (expenses || []).forEach((e) => {
+ const cid = e.category_id || 'uncategorized';
+ if (!byCategory[cid]) {
+ byCategory[cid] = { total: 0, count: 0 };
+ }
+ byCategory[cid].total += e.amount || 0;
+ byCategory[cid].count += 1;
+ });
+
+ return successResponse(res, {
+ period: { from: startDate, to: endDate },
  total,
- count: count || 0,
- by_category: {},
- };
+ count,
+ average: count > 0 ? total / count : 0,
+ by_category: byCategory,
+ });
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Failed to generate summary', 500);
+ }
+}
+
+export async function handleImportExpenses(
+ req: any,
+ res: any
+): Promise<any> {
+ try {
+ const userId = req.user?.id;
+
+ if (!req.file) {
+ return errorResponse(res, 'VALIDATION_ERROR', 'CSV file is required', 422);
+ }
+
+ const businessId = req.body.business_id || req.query.business_id;
+ const csvData = req.file.buffer.toString('utf-8');
+
+ // Parse CSV
+ const records = parse(csvData, {
+ columns: true,
+ skip_empty_lines: true,
+ trim: true,
+ });
+
+ let imported = 0;
+ let failed = 0;
+ const errors: any[] = [];
+
+ for (let i = 0; i < records.length; i++) {
+ const record = records[i];
+
+ try {
+ // Validate basic fields
+ if (!record.date || !record.description || !record.amount) {
+ failed++;
+ errors.push({ row: i + 2, error: 'Missing required fields', data: record });
+ continue;
+ }
+
+ const amount = parseFloat(record.amount);
+ if (isNaN(amount) || amount <= 0) {
+ failed++;
+ errors.push({ row: i + 2, error: 'Invalid amount', data: record });
+ continue;
+ }
+
+ // Find or create category
+ let categoryId = record.category_id;
+ if (!categoryId && record.category) {
+ const { data: existing } = await supabaseAdmin
+ .from('categories')
+ .select('id')
+ .or(`name.ilike.${record.category},slug.eq.${record.category.toLowerCase().replace(/\s+/g, '-')}`)
+ .limit(1);
+
+ if (existing && existing.length > 0) {
+ categoryId = existing[0].id;
+ } else {
+ // Create new category
+ const { data: newCat } = await supabaseAdmin
+ .from('categories')
+ .insert({
+ owner_id: userId,
+ name: record.category,
+ slug: record.category.toLowerCase().replace(/\s+/g, '-'),
+ type: 'expense',
+ })
+ .select('id')
+ .single();
+
+ categoryId = newCat?.id;
+ }
+ }
+
+ const { error } = await supabaseAdmin
+ .from('expenses')
+ .insert({
+ user_id: userId,
+ business_id: businessId,
+ category_id: categoryId,
+ description: record.description,
+ amount,
+ vendor_name: record.vendor_name,
+ expense_date: record.date,
+ payment_method: record.payment_method || null,
+ notes: record.notes,
+ tags: record.tags ? record.tags.split(',').map((t: string) => t.trim()) : [],
+ });
+
+ if (error) {
+ failed++;
+ errors.push({ row: i + 2, error: error.message, data: record });
+ } else {
+ imported++;
+ }
+ } catch (error) {
+ failed++;
+ errors.push({ row: i + 2, error: error instanceof Error ? error.message : 'Unknown error', data: record });
+ }
+ }
+
+ return successResponse(res, {
+ imported,
+ failed,
+ total: records.length,
+ errors,
+ message: `Import completed: ${imported} succeeded, ${failed} failed`,
+ });
+ } catch (error) {
+ return errorResponse(res, 'INTERNAL_ERROR', error instanceof Error ? error.message : 'Import failed', 500);
  }
 }

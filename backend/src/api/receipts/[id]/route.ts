@@ -16,7 +16,6 @@ router.post(
  const result = await receiptService.rescanReceipt(req.params.id);
  return success(res, result);
  } catch (err: any) {
- console.error("Rescan error:", err);
  return error(res, 500, "AI_PROCESSING_FAILED", err.message || "Rescan failed");
  }
  })
@@ -31,7 +30,6 @@ router.post(
  if (!category_id) {
  return error(res, 422, "VALIDATION_ERROR", "category_id is required");
  }
-
  const receiptService = new (await import("../../services/receipt.service")).ReceiptService(req.user!.id);
  try {
  const result = await receiptService.convertToExpense(req.params.id, category_id);

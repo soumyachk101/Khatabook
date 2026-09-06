@@ -1,0 +1,1 @@
+export { handleForgotPassword } from './route';

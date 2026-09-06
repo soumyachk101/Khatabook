@@ -139,40 +139,6 @@ export interface SystemCategory {
 }
 
 export interface GSTReturn {
- id: string;
- userId: string;
- businessId: string;
- financialYear: string;
- quarter: 'Q1' | 'Q2' | 'Q3' | 'Q4';
- quarterStartDate: string;
- quarterEndDate: string;
- totalTaxableValue: number;
- totalCgst: number;
- totalSgst: number;
- totalIgst: number;
- inputCgst: number;
- inputSgst: number;
- inputIgst: number;
- gstr3bTotalLiability: number;
- hsnSummary: Record<string, unknown>[];
- filingStatus: 'draft' | 'ready_to_file' | 'filed' | 'amended';
- filedAt?: string | null;
- createdAt: string;
-}
-
-export interface SystemCategory {
- id: string;
- name: string;
- slug: string;
- type: 'income' | 'expense';
- group: string;
- color: string;
- icon: string;
- gstRate: number | null;
- keywords: string[];
-}
-
-export const DEFAULT_SYSTEM_CATEGORIES: SystemCategory[] = [
  { id: 'meals-entertainment', name: 'Meals & Entertainment', slug: 'meals-entertainment', type: 'expense', group: 'food', color: '#f97316', icon: 'utensils', gstRate: 5, keywords: ['swiggy', 'zomato', 'restaurant', 'cafe', 'food', 'meal'] },
  { id: 'travel-transport', name: 'Travel & Transport', slug: 'travel-transport', type: 'expense', group: 'travel', color: '#3b82f6', icon: 'car', gstRate: 5, keywords: ['uber', 'ola', 'rapido', 'cab', 'taxi', 'metro', 'bus', 'train', 'flight', 'parking'] },
  { id: 'internet-phone', name: 'Internet & Phone', slug: 'internet-phone', type: 'expense', group: 'utilities', color: '#10b981', icon: 'smartphone', gstRate: 18, keywords: ['broadband', 'mobile', 'data', 'recharge', 'wifi', 'jio', 'airtel', 'bsnl', 'vi'] },
