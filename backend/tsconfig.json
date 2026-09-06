@@ -1,7 +1,8 @@
 {
  "compilerOptions": {
  "target": "ES2022",
- "module": "commonjs",
+ "module": "NodeNext",
+ "moduleResolution": "NodeNext",
  "lib": ["ES2022"],
  "outDir": "./dist",
  "rootDir": "./src",
@@ -15,14 +16,9 @@
  "sourceMap": true,
  "baseUrl": ".",
  "paths": {
- "@/*": ["src/*"],
- "@utils/*": ["src/utils/*"],
- "@services/*": ["src/services/*"],
- "@types/*": ["src/types/*"],
- "@middleware/*": ["src/middleware/*"],
- "@api/*": ["src/api/*"]
+ "@/*": ["./src/*"]
  }
  },
- "include": ["src/**/*"],
- "exclude": ["node_modules", "dist", "supabase"]
+ "include": ["src/**/*", "supabase/**/*"],
+ "exclude": ["node_modules", "dist"]
 }

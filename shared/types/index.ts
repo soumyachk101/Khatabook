@@ -5,6 +5,9 @@
 // Re-export everything from constants
 export * from '../constants';
 
+// Re-export AI-specific types
+export * from './ai';
+
 export type StatusType = 'paid' | 'pending' | 'overdue' | 'draft' | 'processing';
 
 export interface User {
@@ -152,101 +155,4 @@ export interface NavItem {
  href: string;
  icon: string;
  activeIcon: string;
-}
-
-// AI Extraction & GST Interfaces
-export interface ReceiptLineItem {
- description: string;
- quantity: number | null;
- unitPrice: number | null;
- gstRate: number | null;
- amount: number | null;
-}
-
-export interface ReceiptExtraction {
- vendorName: string | null;
- vendorAddress: string | null;
- vendorGstin: string | null;
- invoiceNumber: string | null;
- invoiceDate: string | null;
- dueDate: string | null;
- paymentMode: string | null;
- subTotal: number | null;
- cgstAmount: number | null;
- sgstAmount: number | null;
- igstAmount: number | null;
- cessAmount: number | null;
- discountAmount: number | null;
- totalAmount: number | null;
- currency: string;
- lineItems: ReceiptLineItem[];
- confidence: number;
- processingStatus: 'pending' | 'processing' | 'completed' | 'failed' | 'review_required';
- processingError: string | null;
- modelVersion: string | null;
-}
-
-export interface CategorizeRequest {
- description: string;
- amount: number;
- vendorName?: string;
- vendorGstin?: string;
- previousCategoryId?: string | null;
- businessId?: string;
-}
-
-export interface CategorizeResult {
- categoryId: string;
- categoryName: string;
- categorySlug: string;
- categoryGroup: string;
- confidence: number;
- gstRate: number | null;
- hsnCode: string | null;
- suggestedSubcategory: string | null;
- reasoning: string;
-}
-
-export interface GSTDetail {
- vendorGstin: string;
- placeOfSupply: string;
- placeOfSupplyState: string;
- isInterstate: boolean;
- subTotal: number;
- cgstAmount: number;
- sgstAmount: number;
- igstAmount: number;
- totalTax: number;
- gstRate: number;
- hsnCode: string | null;
-}
-
-export interface GSTR1Entry {
- invoiceNumber: string;
- invoiceDate: string;
- recipientGstin: string;
- recipientName: string;
- placeOfSupply: string;
- taxableValue: number;
- cgst: number;
- sgst: number;
- igst: number;
- cess: number;
- invoiceType: 'B2B' | 'B2C' | 'B2CL' | 'B2CS';
- hsnCode: string | null;
-}
-
-export interface GSTR3BSummary {
- outwardTaxable: number;
- outwardIgst: number;
- outwardCess: number;
- inwardTaxable: number;
- inputCgst: number;
- inputSgst: number;
- inputIgst: number;
- inputCess: number;
- netCgstLiability: number;
- netSgstLiability: number;
- netIgstLiability: number;
- totalLiability: number;
 }

@@ -1,64 +1,87 @@
-import { Request, Response, NextFunction } from "express";
+import { Request, Response, NextFunction } from 'express';
+import { ApiResponse } from '../types';
 
-export interface AppError extends Error {
- statusCode?: number;
- code?: string;
- details?: Record<string, unknown>;
+export class AppError extends Error {
+ constructor(
+ public statusCode: number,
+ public code: string,
+ message: string,
+ public details?: Record<string, unknown>
+ ) {
+ super(message);
+ this.name = 'AppError';
+ }
 }
 
-/**
- * Global error handler middleware.
- * Catches errors from route handlers and formats them consistently.
- */
 export function errorHandler(
- err: AppError,
+ err: Error,
  req: Request,
- res: Response,
- _next: NextFunction
+ res: Response<ApiResponse>,
+ next: NextFunction
 ): void {
- const statusCode = err.statusCode || 500;
- const code = err.code || "INTERNAL_ERROR";
-
- console.error(`[${req.method} ${req.path}] Error:`, {
- statusCode,
- code,
+ console.error('Error:', {
  message: err.message,
  stack: err.stack,
+ url: req.url,
+ method: req.method,
+ body: req.body,
  });
 
- res.status(statusCode).json({
+ if (err instanceof AppError) {
+ res.status(err.statusCode).json({
  success: false,
- data: null,
  error: {
- code,
- message: err.message || "Internal server error",
- details: err.details || {},
+ code: err.code,
+ message: err.message,
+ details: err.details,
+ },
+ });
+ return;
+ }
+
+ // Handle known error types
+ if (err.name === 'ValidationError') {
+ res.status(422).json({
+ success: false,
+ error: {
+ code: 'VALIDATION_ERROR',
+ message: err.message,
+ },
+ });
+ return;
+ }
+
+ if (err.name === 'UnauthorizedError') {
+ res.status(401).json({
+ success: false,
+ error: {
+ code: 'AUTH_INVALID',
+ message: 'Unauthorized',
+ },
+ });
+ return;
+ }
+
+ // Default error
+ res.status(500).json({
+ success: false,
+ error: {
+ code: 'INTERNAL_ERROR',
+ message: 'An unexpected error occurred. Please try again later.',
+ details: process.env.NODE_ENV === 'development' ? { stack: err.stack } : undefined,
  },
  });
 }
 
-/**
- * 404 Not Found handler
- */
-export function notFoundHandler(req: Request, res: Response): void {
+export function notFoundHandler(
+ req: Request,
+ res: Response<ApiResponse>
+): void {
  res.status(404).json({
  success: false,
- data: null,
  error: {
- code: "NOT_FOUND",
+ code: 'NOT_FOUND',
  message: `Route ${req.method} ${req.path} not found`,
- details: {},
  },
  });
-}
-
-/**
- * Async wrapper - converts promise rejections to thrown errors
- */
-export function asyncHandler(
- fn: (req: Request, res: Response, next: NextFunction) => Promise<void> | void
-) {
- return (req: Request, res: Response, next: NextFunction): void => {
- Promise.resolve(fn(req, res, next)).catch(next);
- };
 }

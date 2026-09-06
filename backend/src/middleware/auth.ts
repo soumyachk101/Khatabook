@@ -1,133 +1,112 @@
-import { Request, Response, NextFunction } from "express";
-import { supabase } from "../utils/supabase";
-import { AuthenticatedUser } from "../types";
+import { Request, Response, NextFunction } from 'express';
+import jwt from 'jsonwebtoken';
+import { supabase } from '../utils/storage';
 
-/**
- * Extended Express Request type with authenticated user
- */
 export interface AuthenticatedRequest extends Request {
- user?: AuthenticatedUser;
+ user?: {
+ id: string;
+ email: string;
+ phone?: string;
+ role?: string;
+ };
 }
 
-/**
- * Verifies the Supabase JWT token from the Authorization header.
- * Attaches the user profile to req.user.
- */
-export async function authMiddleware(
+const JWT_SECRET = process.env.JWT_SECRET || 'your-secret-key-change-in-production';
+
+export function authMiddleware(
  req: AuthenticatedRequest,
  res: Response,
  next: NextFunction
-): Promise<void> {
- try {
+): void {
  const authHeader = req.headers.authorization;
- if (!authHeader || !authHeader.startsWith("Bearer ")) {
+
+ if (!authHeader || !authHeader.startsWith('Bearer ')) {
  res.status(401).json({
  success: false,
  error: {
- code: "AUTH_REQUIRED",
- message: "Missing or invalid Authorization header",
- details: {},
+ code: 'AUTH_REQUIRED',
+ message: 'Missing or invalid authorization token',
  },
  });
  return;
  }
 
- const accessToken = authHeader.replace("Bearer ", "").trim();
+ const token = authHeader.substring(7);
 
- const {
- data: { user },
- error: authError,
- } = await supabase.auth.getUser(accessToken);
-
- if (authError || !user) {
- res.status(401).json({
- success: false,
- error: {
- code: "AUTH_INVALID",
- message: "Invalid or expired token",
- details: {},
- },
- });
- return;
- }
-
- // Fetch the user's profile
- const { data: profile, error: profileError } = await supabase
- .from("profiles")
- .select("*")
- .eq("id", user.id)
- .single();
-
- if (profileError || !profile) {
- res.status(401).json({
- success: false,
- error: {
- code: "AUTH_INVALID",
- message: "User profile not found",
- details: {},
- },
- });
- return;
- }
-
- req.user = {
- id: user.id,
- email: user.email || undefined,
- phone: user.phone || undefined,
- full_name: profile.full_name,
- plan: profile.subscription_plan as AuthenticatedUser["plan"],
+ try {
+ // Verify JWT
+ const decoded = jwt.verify(token, JWT_SECRET) as {
+ id: string;
+ email: string;
+ phone?: string;
  };
 
+ // Attach user to request
+ req.user = decoded;
  next();
- } catch (err) {
- console.error("Auth middleware error:", err);
- res.status(500).json({
+ } catch (error) {
+ res.status(401).json({
  success: false,
  error: {
- code: "INTERNAL_ERROR",
- message: "Authentication failed due to server error",
- details: {},
+ code: 'AUTH_INVALID',
+ message: 'Invalid or expired token',
  },
  });
- return;
  }
 }
 
-/**
- * Optional auth: attaches user if token is present, but does not block.
- */
-export async function optionalAuth(
+export function optionalAuth(
  req: AuthenticatedRequest,
  res: Response,
  next: NextFunction
-): Promise<void> {
+): void {
  const authHeader = req.headers.authorization;
- if (!authHeader || !authHeader.startsWith("Bearer ")) {
+
+ if (!authHeader || !authHeader.startsWith('Bearer ')) {
  next();
  return;
  }
 
+ const token = authHeader.substring(7);
+
  try {
- const accessToken = authHeader.replace("Bearer ", "").trim();
- const { data: { user } } = await supabase.auth.getUser(accessToken);
- if (user) {
- const { data: profile } = await supabase
- .from("profiles")
- .select("*")
- .eq("id", user.id)
- .single();
- if (profile) {
- req.user = {
- id: user.id,
- email: user.email || undefined,
- phone: user.phone || undefined,
- full_name: profile.full_name,
- plan: profile.subscription_plan as AuthenticatedUser["plan"],
+ const decoded = jwt.verify(token, JWT_SECRET) as {
+ id: string;
+ email: string;
+ phone?: string;
  };
- }
- }
+ req.user = decoded;
  } catch {
- // Silently continue without user context
+ // Ignore invalid token for optional auth
  }
+
  next();
+}
+
+export function requireRole(...allowedRoles: string[]) {
+ return (req: AuthenticatedRequest, res: Response, next: NextFunction): void => {
+ if (!req.user?.role) {
+ res.status(403).json({
+ success: false,
+ error: {
+ code: 'FORBIDDEN',
+ message: 'Insufficient permissions',
+ },
+ });
+ return;
+ }
+
+ if (!allowedRoles.includes(req.user.role)) {
+ res.status(403).json({
+ success: false,
+ error: {
+ code: 'FORBIDDEN',
+ message: 'You do not have permission to perform this action',
+ },
+ });
+ return;
+ }
+
+ next();
+ };
 }

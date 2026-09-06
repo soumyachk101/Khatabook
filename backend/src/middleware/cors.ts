@@ -1,52 +1,41 @@
-import { Request, Response, NextFunction } from "express";
-import cors from "cors";
+import cors from 'cors';
+import { Express } from 'express';
 
-const allowedOrigins = [
- "http://localhost:3000",
- "http://localhost:3001",
- "http://localhost:5173",
- "http://localhost:5174",
- "https://khatabookai.com",
- "https://app.khatabookai.com",
- "https://*.khatabookai.com",
-];
-
-export const corsMiddleware = cors({
+export function configureCors(app: Express): void {
+ const corsOptions: cors.CorsOptions = {
  origin: (origin, callback) => {
- // Allow requests with no origin (e.g., mobile apps, curl, Postman)
+ // Allow requests with no origin (mobile apps, curl, etc.)
  if (!origin) return callback(null, true);
- if (allowedOrigins.some((o) => origin === o || (o.startsWith("*") && origin.endsWith(o.slice(2))))) {
- return callback(null, true);
+
+ const allowedOrigins = [
+ process.env.APP_URL || 'http://localhost:3000',
+ process.env.API_URL || 'http://localhost:3000',
+ 'https://khatabookai.com',
+ 'https://app.khatabookai.com',
+ 'https://api.khatabookai.com',
+ 'http://localhost:3001',
+ 'http://localhost:5173',
+ ];
+
+ if (process.env.NODE_ENV === 'development') {
+ allowedOrigins.push('http://localhost:3000', 'http://localhost:5173');
  }
- return callback(new Error("Not allowed by CORS"), false);
+
+ if (allowedOrigins.includes(origin)) {
+ callback(null, true);
+ } else {
+ callback(new Error(`Origin ${origin} not allowed by CORS`));
+ }
  },
  credentials: true,
- methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
- allowedHeaders: [
- "Content-Type",
- "Authorization",
- "X-Requested-With",
- "Accept",
- "Origin",
- ],
- maxAge: 86400, // 24 hours preflight cache
-});
+ methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
+ allowedHeaders: ['Content-Type', 'Authorization', 'X-Requested-With'],
+ exposedHeaders: ['X-RateLimit-Limit', 'X-RateLimit-Remaining', 'X-RateLimit-Reset', 'X-Total-Count'],
+ maxAge: 86400, // 24 hours
+ };
 
-/**
- * Security headers
- */
-export function securityHeaders(
- req: Request,
- res: Response,
- next: NextFunction
-): void {
- res.setHeader("X-Content-Type-Options", "nosniff");
- res.setHeader("X-Frame-Options", "DENY");
- res.setHeader("X-XSS-Protection", "1; mode=block");
- res.setHeader("Referrer-Policy", "strict-origin-when-cross-origin");
- res.setHeader(
- "Permissions-Policy",
- "geolocation=(), microphone=(), camera=()"
- );
- next();
+ app.use(cors(corsOptions));
+
+ // Handle preflight requests
+ app.options('*', cors(corsOptions));
 }

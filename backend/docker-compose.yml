@@ -1,9 +1,12 @@
 # =============================================================================
-# Khatabook AI — Docker Compose (Local Development)
+# Khatabook AI — Backend Docker Compose (Local Development)
+# =============================================================================
+# Starts PostgreSQL, Redis, backend API, and Adminer for local development.
+# Usage: docker compose -f backend/docker-compose.yml up -d
 # =============================================================================
 
 services:
- # PostgreSQL Database
+ # ── PostgreSQL Database ──────────────────────────────────────────────────
  db:
  image: postgres:15-alpine
  container_name: khatabook-db
@@ -14,9 +17,10 @@ services:
  POSTGRES_USER: postgres
  POSTGRES_PASSWORD: postgres
  POSTGRES_DB: khatabook
+ POSTGRES_INITDB_ARGS: "-E UTF8 --lc-collate=en_US.UTF-8 --lc-ctype=en_US.UTF-8"
  volumes:
  - pgdata:/var/lib/postgresql/data
- - ./supabase/migrations:/docker-entrypoint-initdb.d
+ - ./supabase/migrations:/docker-entrypoint-initdb.d:ro
  healthcheck:
  test: ["CMD-SHELL", "pg_isready -U postgres -d khatabook"]
  interval: 5s
@@ -24,8 +28,11 @@ services:
  retries: 5
  networks:
  - khatabook
+ labels:
+ com.khatabook.service: "database"
+ com.khatabook.managed: "false"
 
- # Redis Cache & Queue
+ # ── Redis Cache & Queue ──────────────────────────────────────────────────
  redis:
  image: redis:7-alpine
  container_name: khatabook-redis
@@ -34,6 +41,7 @@ services:
  - "6379:6379"
  volumes:
  - redisdata:/data
+ command: redis-server --appendonly yes --maxmemory 256mb --maxmemory-policy allkeys-lru
  healthcheck:
  test: ["CMD", "redis-cli", "ping"]
  interval: 5s
@@ -41,8 +49,10 @@ services:
  retries: 5
  networks:
  - khatabook
+ labels:
+ com.khatabook.service: "cache"
 
- # Backend API
+ # ── Backend API Service ──────────────────────────────────────────────────
  backend:
  build:
  context: ./backend
@@ -54,23 +64,31 @@ services:
  env_file:
  - ./backend/.env.example
  environment:
- # Override specific values for Docker
+ # Override specific values for Docker networking
  DATABASE_URL: postgres://postgres:postgres@db:5432/khatabook
  REDIS_URL: redis://redis:6379
- SUPABASE_URL: http://host.docker.internal:54321
+ UPSTASH_REDIS_REST_URL: redis://redis:6379
+ UPSTASH_REDIS_REST_TOKEN: local-redis-token
  depends_on:
  db:
  condition: service_healthy
  redis:
  condition: service_healthy
  volumes:
+ # Mount source for hot-reload in development
  - ./backend/src:/app/src:cached
+ # Exclude node_modules from bind mount
+ - /app/node_modules
  networks:
  - khatabook
+ labels:
+ com.khatabook.service: "backend"
  # Uncomment for development with hot-reload
  # command: npm run dev
+ # profiles:
+ # - dev
 
- # Adminer (DB Management UI)
+ # ── Adminer (DB Management UI) ──────────────────────────────────────────
  adminer:
  image: adminer:latest
  container_name: khatabook-adminer
@@ -79,10 +97,14 @@ services:
  - "8080:8080"
  environment:
  ADMINER_DEFAULT_SERVER: db
+ ADMINER_DESIGN: "nette"
+ ADMINER_PLUGINS: "enum-types json-columns"
  depends_on:
  - db
  networks:
  - khatabook
+ profiles:
+ - dev
 
 volumes:
  pgdata:
@@ -93,3 +115,4 @@ volumes:
 networks:
  khatabook:
  driver: bridge
+ name: khatabook-network

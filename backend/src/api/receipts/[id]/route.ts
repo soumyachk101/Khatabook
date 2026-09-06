@@ -1,43 +1,45 @@
-import { NextResponse } from 'next/server';
-import { supabase } from '@/lib/supabase';
+import { Router, Response } from "express";
+import { asyncHandler } from "../../middleware/error-handler";
+import type { AuthenticatedRequest } from "../../middleware/auth";
+import { authMiddleware } from "../../middleware/auth";
+import { success, error, Errors } from "../../utils/response";
 
-export async function GET(
- request: NextRequest,
- { params }: { params: { id: string } }
-) {
+const router = Router();
+
+// POST /receipts/:id/rescan
+router.post(
+ "/:id/rescan",
+ authMiddleware,
+ asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+ const receiptService = new (await import("../../services/receipt.service")).ReceiptService(req.user!.id);
  try {
- const { data, error } = await supabase
- .from('receipts')
- .select('*')
- .eq('id', params.id)
- .single();
+ const result = await receiptService.rescanReceipt(req.params.id);
+ return success(res, result);
+ } catch (err: any) {
+ console.error("Rescan error:", err);
+ return error(res, 500, "AI_PROCESSING_FAILED", err.message || "Rescan failed");
+ }
+ })
+);
 
- if (error) {
- return NextResponse.json({ error: 'Receipt not found' }, { status: 404 });
+// POST /receipts/:id/convert-to-expense
+router.post(
+ "/:id/convert-to-expense",
+ authMiddleware,
+ asyncHandler(async (req: AuthenticatedRequest, res: Response) => {
+ const { category_id } = req.body;
+ if (!category_id) {
+ return error(res, 422, "VALIDATION_ERROR", "category_id is required");
  }
 
- return NextResponse.json(data);
- } catch (error) {
- return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
- }
-}
-
-export async function DELETE(
- request: NextRequest,
- { params }: { params: { id: string } }
-) {
+ const receiptService = new (await import("../../services/receipt.service")).ReceiptService(req.user!.id);
  try {
- const { error } = await supabase
- .from('receipts')
- .delete()
- .eq('id', params.id);
-
- if (error) {
- return NextResponse.json({ error: error.message }, { status: 400 });
+ const result = await receiptService.convertToExpense(req.params.id, category_id);
+ return success(res, result);
+ } catch (err: any) {
+ return error(res, 500, "INTERNAL_ERROR", err.message || "Conversion failed");
  }
+ })
+);
 
- return NextResponse.json({ message: 'Receipt deleted successfully' });
- } catch (error) {
- return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
- }
-}
+export default router;

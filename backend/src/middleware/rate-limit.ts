@@ -1,90 +1,110 @@
-import { Request, Response, NextFunction } from "express";
-import { Ratelimit } from "@upstash/ratelimit";
-import { redis } from "../utils/redis";
+import { Request, Response, NextFunction } from 'express';
+import { Ratelimit } from 'bullmq'; // Using Redis-based rate limiting
+import { redis } from '../utils/storage';
 
-// -------------------------------------------------------
-// Rate limiters
-// -------------------------------------------------------
+// Rate limit tiers based on subscription plan
+const TIER_LIMITS: Record<string, { windowMs: number; max: number; burstMax: number }> = {
+ free: { windowMs: 60000, max: 100, burstMax: 20 },
+ starter: { windowMs: 60000, max: 300, burstMax: 50 },
+ pro: { windowMs: 60000, max: 500, burstMax: 100 },
+ enterprise: { windowMs: 60000, max: 2000, burstMax: 500 },
+};
 
-// General authenticated endpoints: 100 req/min
-export const generalLimiter = new Ratelimit({
- redis,
- limiter: Ratelimit.slidingWindow(100, "1 m"),
- analytics: true,
- prefix: "ratelimit:general",
-});
+// AI endpoints get stricter limits
+const AI_LIMITS = { windowMs: 60000, max: 10, burstMax: 3 };
 
-// Stricter limit for AI endpoints: 10 req/min
-export const aiLimiter = new Ratelimit({
- redis,
- limiter: Ratelimit.slidingWindow(10, "1 m"),
- analytics: true,
- prefix: "ratelimit:ai",
-});
+interface RateLimitConfig {
+ windowMs: number;
+ max: number;
+ burstMax: number;
+}
 
-// Payment endpoints: 30 req/min
-export const paymentLimiter = new Ratelimit({
- redis,
- limiter: Ratelimit.slidingWindow(30, "1 m"),
- analytics: true,
- prefix: "ratelimit:payment",
-});
-
-// Webhook endpoints: 200 req/min (higher because multiple events)
-export const webhookLimiter = new Ratelimit({
- redis,
- limiter: Ratelimit.slidingWindow(200, "1 m"),
- analytics: true,
- prefix: "ratelimit:webhook",
-});
-
-// Upload endpoints: 20 req/min
-export const uploadLimiter = new Ratelimit({
- redis,
- limiter: Ratelimit.slidingWindow(20, "1 m"),
- analytics: true,
- prefix: "ratelimit:upload",
-});
-
-/**
- * Apply a rate limiter to a route
- */
-export function rateLimit(limiter: Ratelimit) {
- return async (req: Request, res: Response, next: NextFunction) => {
+async function checkRateLimit(
+ key: string,
+ config: RateLimitConfig
+): Promise<{ allowed: boolean; remaining: number; reset: number }> {
  try {
- // Try to use Upstash rate limiter
- const identifier = (req as Request & { user?: { id: string } }).user?.id || req.ip;
- const { success, limit, remaining, reset } = await limiter.limit(identifier);
+ const { Redis } = await import('ioredis');
+ const rateLimiter = new Ratelimit({
+ connection: { host: 'localhost', port: 6379 } as any,
+ limiter: Ratelimit.slidingWindow(config.max, `${config.windowMs / 1000} s`),
+ });
 
- res.setHeader("X-RateLimit-Limit", limit.toString());
- res.setHeader("X-RateLimit-Remaining", remaining.toString());
- res.setHeader("X-RateLimit-Reset", reset.toString());
+ const { remaining, reset } = await rateLimiter.limit(key);
 
- if (!success) {
+ return {
+ allowed: remaining > 0,
+ remaining,
+ reset,
+ };
+ } catch {
+ // If Redis is unavailable, allow the request
+ return { allowed: true, remaining: config.max, reset: Date.now() + config.windowMs };
+ }
+}
+
+export function rateLimitMiddleware(
+ config: RateLimitConfig = { windowMs: 60000, max: 100, burstMax: 20 }
+) {
+ return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
+ const ip = req.ip || req.connection.remoteAddress || 'unknown';
+
+ // Burst check (10-second window)
+ const burstKey = `burst:${ip}`;
+ const burstResult = await checkRateLimit(burstKey, {
+ windowMs: 10000,
+ max: config.burstMax,
+ burstMax: config.burstMax,
+ });
+
+ if (!burstResult.allowed) {
+ res.set({
+ 'X-RateLimit-Limit': config.burstMax.toString(),
+ 'X-RateLimit-Remaining': '0',
+ 'X-RateLimit-Reset': burstResult.reset.toString(),
+ });
+
  res.status(429).json({
  success: false,
- data: null,
  error: {
- code: "RATE_LIMIT_EXCEEDED",
- message: "Too many requests. Please try again later.",
- details: { retry_after: reset },
+ code: 'RATE_LIMIT_EXCEEDED',
+ message: 'Too many requests. Please slow down.',
+ },
+ });
+ return;
+ }
+
+ // Regular rate limit
+ const rateLimitKey = `ratelimit:${ip}`;
+ const result = await checkRateLimit(rateLimitKey, config);
+
+ res.set({
+ 'X-RateLimit-Limit': config.max.toString(),
+ 'X-RateLimit-Remaining': result.remaining.toString(),
+ 'X-RateLimit-Reset': result.reset.toString(),
+ });
+
+ if (!result.allowed) {
+ res.status(429).json({
+ success: false,
+ error: {
+ code: 'RATE_LIMIT_EXCEEDED',
+ message: 'Too many requests. Please try again later.',
  },
  });
  return;
  }
 
  next();
- } catch (err) {
- // If Redis is down, fail open (don't block legitimate requests)
- console.warn("Rate limiter error (failing open):", err);
- next();
- }
  };
 }
 
-// Convenience exports
-export const generalRateLimit = rateLimit(generalLimiter);
-export const aiRateLimit = rateLimit(aiLimiter);
-export const paymentRateLimit = rateLimit(paymentLimiter);
-export const webhookRateLimit = rateLimit(webhookLimiter);
-export const uploadRateLimit = rateLimit(uploadLimiter);
+export function aiRateLimit() {
+ return rateLimitMiddleware(AI_LIMITS);
+}
+
+export function getRateLimitForUser(
+ subscriptionPlan: string
+): RateLimitConfig {
+ return TIER_LIMITS[subscriptionPlan] || TIER_LIMITS.free;
+}

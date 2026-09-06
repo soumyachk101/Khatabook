@@ -2,7 +2,11 @@
  "$schema": "https://railway.app/railway.schema.json",
  "build": {
  "builder": "DOCKERFILE",
- "dockerfilePath": "./Dockerfile"
+ "dockerfilePath": "./Dockerfile",
+ "watchPatterns": [
+ "src/**/*.ts",
+ "package.json"
+ ]
  },
  "deploy": {
  "restartPolicyType": "ON_FAILURE",
@@ -12,14 +16,16 @@
  "numReplicas": 1,
  "sleepApplication": false,
  "multiRegionConfig": {
- "us-west2": {
- "numReplicas": 1
+ "bom1": {
+ "numReplicas": 1,
+ "weight": 100
  }
  }
  },
  "env": {
  "NODE_ENV": "production",
  "PORT": "3001",
- "LOG_LEVEL": "info"
+ "LOG_LEVEL": "info",
+ "TZ": "Asia/Kolkata"
  }
 }
